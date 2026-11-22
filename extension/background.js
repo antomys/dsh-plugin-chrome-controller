@@ -1,3 +1,4 @@
+import { matchesAccept, selectDownloadCandidate } from './download-capture.js'
 import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, normalizeDshOrigin } from './origin.js'
 import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } from './poi.js'
 import { normalizeText, selectElementTarget, validateTargetDeclaration } from './element-target.js'
@@ -136,6 +137,19 @@ const MAX_EXTRACT_ITEMS = 100
 const MAX_EXTRACT_CHARS = 50_000
 const PAGINATION_PAGE_WAIT_MS = 5_000
 const PAGINATION_LIMITS = Object.freeze({ maxRows: 1_000, maxColumns: 30, maxPageChars: 100_000, maxResultChars: 50_000 })
+
+// Capturing a download: the click opens four possible sources for timeoutMs,
+// and each source can report at most a few files to keep the result small.
+const DEFAULT_CAPTURE_DOWNLOAD_TIMEOUT_MS = 10_000
+const MAX_CAPTURE_DOWNLOAD_TIMEOUT_MS = 30_000
+const CAPTURE_DOWNLOAD_POLL_MS = 100
+const CAPTURE_DOWNLOAD_SPY_READ_MS = 200
+const MAX_CAPTURE_DOWNLOAD_ACCEPT_ENTRIES = 10
+const MAX_CAPTURE_DOWNLOAD_ACCEPT_CHARS = 100
+const MAX_CAPTURE_DOWNLOAD_CANDIDATES = 50
+const MAX_CAPTURE_DOWNLOAD_RESPONSE_BODIES = 10
+const MAX_CAPTURE_DOWNLOAD_NETWORK_BYTES = 20 * 1024 * 1024
+const MAX_CAPTURE_DOWNLOAD_ALSO = 10
 // Base64 inflates by 4/3, so 10 MB stays below the DSH bridge's 20 MB body limit.
 const MAX_FETCH_FILE_BYTES = 10 * 1024 * 1024
 // A credentialed service-worker retry must be approved by the user in DSH
@@ -959,6 +973,54 @@ async function requireTargetStillAtPoint(target, nodeId, x, y, contextId) {
 }
 
 
+/**
+ * Validate a click declaration and return its mode: "selector", "xpath",
+ * "text", or undefined for viewport coordinates. Shared by dsh_browser_click
+ * and dsh_browser_capture_download, which click their target the same way.
+ */
+function requireClickTarget(params) {
+  const mode = requireTargetDeclaration(params)
+  const hasElement = mode !== undefined
+  const hasCoordinates = Number.isFinite(params.x) && Number.isFinite(params.y)
+  if (mode === 'selector') requireCssSelector(params.selector)
+  if (hasElement && (params.x !== undefined || params.y !== undefined)) {
+    throw new Error('Provide a selector, xpath, or text, or x and y click coordinates, not both')
+  }
+  if (!hasElement && !hasCoordinates) throw new Error('Provide a CSS selector or x and y click coordinates')
+  if (hasCoordinates && (params.x < 0 || params.y < 0 || params.x > 10000 || params.y > 10000)) {
+    throw new Error('Click coordinates must be between 0 and 10000')
+  }
+  return mode
+}
+
+/**
+ * Resolve the viewport point a real pointer click would hit: an element target
+ * is scrolled into view and checked (visible, enabled, in the viewport, not
+ * covered), and coordinates are checked against the current viewport. Returns
+ * the element's nodeId so the caller can pass beforePress to dispatchClickAt,
+ * which checks that same node again just before the press. Shared by
+ * dsh_browser_click and dsh_browser_capture_download.
+ */
+async function resolveClickPoint(params, mode, target) {
+  if (mode !== undefined) {
+    const point = await resolveTargetPoint(target, params, mode)
+    return {
+      x: point.x,
+      y: point.y,
+      elementResult: point.result,
+      beforePress: () => requireTargetStillAtPoint(target, point.nodeId, point.x, point.y, point.contextId),
+    }
+  }
+  if (debuggerTargetsNeedingFreshCoordinates.has(target)) {
+    throw new Error('Chrome changed the page viewport when browser control connected. Take a fresh screenshot or use a CSS selector, then retry.')
+  }
+  const viewport = await viewportSize(target)
+  if (params.x < 0 || params.y < 0 || params.x >= viewport.width || params.y >= viewport.height) {
+    throw new Error('Click coordinates are outside the viewport. Scroll the target into view and use current viewport coordinates.')
+  }
+  return { x: params.x, y: params.y, elementResult: {} }
+}
+
 /** Resolve a CSS selector against the main document and require exactly one match. */
 async function querySelectorNode(target, selector) {
   const document = await debuggerCommand(target, 'DOM.getDocument', { depth: 1, pierce: true })
@@ -1491,12 +1553,14 @@ function delay(ms, signal) {
 }
 
 /**
- * Response upload timeout. Only page.fetchFile and page.fetchFileRetry results carry file bytes large
- * enough to need more: 10 s plus 10 s per MB of base64. Every other operation
- * keeps the default 10 s.
+ * Response upload timeout. Only operations whose results carry file bytes large enough to need more
+ * get it: 10 s plus 10 s per MB of base64. Every other operation keeps the
+ * default 10 s.
  */
 function responseTimeoutMs(method, result) {
-  if ((method !== 'page.fetchFile' && method !== 'page.fetchFileRetry') || typeof result?.base64 !== 'string') return 10_000
+  const carriesFileBytes = method === 'page.fetchFile' || method === 'page.fetchFileRetry'
+    || method === 'page.captureDownload'
+  if (!carriesFileBytes || typeof result?.base64 !== 'string') return 10_000
   return 10_000 + Math.ceil(result.base64.length / (1024 * 1024)) * 10_000
 }
 
@@ -2503,6 +2567,8 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     }
     case 'page.networkCapture':
       return captureNetwork(params, signal)
+    case 'page.captureDownload':
+      return captureDownload(params, signal)
     case 'page.consoleCapture':
       return captureConsole(params, signal)
     case 'page.extract':
@@ -3408,46 +3474,14 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     }
     case 'page.click': {
       const tabId = requireTabId(params.tabId)
-      const mode = requireTargetDeclaration(params)
-      const hasSelector = mode === 'selector'
-      const hasElement = mode !== undefined
-      const hasCoords = Number.isFinite(params.x) && Number.isFinite(params.y)
-      const animate = true
-      if (hasSelector) requireCssSelector(params.selector)
-      if (hasElement && (params.x !== undefined || params.y !== undefined)) {
-        throw new Error('Provide a selector, xpath, or text, or x and y click coordinates, not both')
-      }
-      if (!hasElement && !hasCoords) throw new Error('Provide a CSS selector or x and y click coordinates')
-      if (hasCoords && (params.x < 0 || params.y < 0 || params.x > 10000 || params.y > 10000)) {
-        throw new Error('Click coordinates must be between 0 and 10000')
-      }
+      const mode = requireClickTarget(params)
       return withDebugger(tabId, async target => {
-        let x = params.x
-        let y = params.y
-        let elementResult = {}
-        let nodeId
-        let contextId
-        if (hasElement) {
-          const point = await resolveTargetPoint(target, params, mode)
-          ;({ nodeId, contextId, x, y } = point)
-          elementResult = point.result
-        } else {
-          if (debuggerTargetsNeedingFreshCoordinates.has(target)) {
-            throw new Error('Chrome changed the page viewport when browser control connected. Take a fresh screenshot or use a CSS selector, then retry.')
-          }
-          const viewport = await viewportSize(target)
-          if (x < 0 || y < 0 || x >= viewport.width || y >= viewport.height) {
-            throw new Error('Click coordinates are outside the viewport. Scroll the target into view and use current viewport coordinates.')
-          }
-        }
+        const clickPoint = await resolveClickPoint(params, mode, target)
         // The press goes to the node chosen above or to nothing: after the
         // cursor animation it is checked again, so a replacement drawn into
         // the same place is never clicked.
-        if (animate) {
-          const check = nodeId === undefined ? undefined : () => requireTargetStillAtPoint(target, nodeId, x, y, contextId)
-          await dispatchClickAt(target, tabId, x, y, check, check)
-        }
-        return { tabId, clicked: true, ...elementResult, x, y }
+        await dispatchClickAt(target, tabId, clickPoint.x, clickPoint.y, clickPoint.beforePress, clickPoint.beforePress)
+        return { tabId, clicked: true, ...clickPoint.elementResult, x: clickPoint.x, y: clickPoint.y }
       })
     }
     case 'page.drag': {
@@ -8183,6 +8217,569 @@ async function captureNetwork(params, signal) {
     } finally {
       chrome.debugger.onEvent.removeListener(onEvent)
       await debuggerCommand(target, 'Network.disable').catch(() => {})
+    }
+  })
+}
+
+/**
+ * Injected into the clicked tab's main world before the click: record the blob
+ * URLs the page creates and the download links its own scripts click. State
+ * lives on a window global so a later isolated-world call can read it; the
+ * originals are kept so the finally can restore both wrappers. A page
+ * navigation discards the state and the wrappers with the old document, which
+ * is why the tool reports navigated: true and a second call is the retry.
+ */
+function installCaptureDownloadSpy() {
+  const KEY = '__dshCaptureDownloadSpy'
+  const MAX_RECORDS = 20
+  const previous = globalThis[KEY]
+  if (previous !== undefined && previous.active === true) {
+    try { URL.createObjectURL = previous.originalCreateObjectURL } catch {}
+    try { HTMLAnchorElement.prototype.click = previous.originalAnchorClick } catch {}
+  }
+  const state = {
+    active: true,
+    blobs: [],
+    anchors: [],
+    installedAt: Date.now(),
+    originalCreateObjectURL: URL.createObjectURL,
+    originalAnchorClick: HTMLAnchorElement.prototype.click,
+  }
+  URL.createObjectURL = function createObjectURL(object) {
+    const url = state.originalCreateObjectURL.call(URL, object)
+    try {
+      if (object instanceof Blob && state.blobs.length < MAX_RECORDS) {
+        state.blobs.push({
+          url: String(url),
+          type: String(object.type ?? ''),
+          size: Number(object.size) || 0,
+          at: Date.now(),
+        })
+      }
+    } catch {
+      // Recording is best-effort; the blob URL itself is still returned.
+    }
+    return url
+  }
+  HTMLAnchorElement.prototype.click = function click() {
+    try {
+      if (state.anchors.length < MAX_RECORDS && this.hasAttribute('download')) {
+        state.anchors.push({
+          href: String(this.href ?? ''),
+          download: String(this.getAttribute('download') ?? ''),
+          at: Date.now(),
+        })
+      }
+    } catch {
+      // Recording is best-effort; the page's click still runs.
+    }
+    return state.originalAnchorClick.call(this)
+  }
+  globalThis[KEY] = state
+  return { installed: true }
+}
+
+/** Injected into the clicked tab: read the capture spy's recorded blobs and anchors. */
+function readCaptureDownloadSpy() {
+  const state = globalThis.__dshCaptureDownloadSpy
+  if (state === undefined || state.active !== true) return { active: false, blobs: [], anchors: [] }
+  return {
+    active: true,
+    blobs: state.blobs.map(record => ({ url: record.url, type: record.type, size: record.size, at: record.at })),
+    anchors: state.anchors.map(record => ({ href: record.href, download: record.download, at: record.at })),
+  }
+}
+
+/** Injected into the clicked tab: restore URL.createObjectURL and anchor clicks. */
+function uninstallCaptureDownloadSpy() {
+  const state = globalThis.__dshCaptureDownloadSpy
+  if (state === undefined) return { removed: false }
+  try { URL.createObjectURL = state.originalCreateObjectURL } catch {}
+  try { HTMLAnchorElement.prototype.click = state.originalAnchorClick } catch {}
+  state.active = false
+  delete globalThis.__dshCaptureDownloadSpy
+  return { removed: true }
+}
+
+/** Base64-encode bytes without spreading a large array into String.fromCharCode. */
+function encodeBase64Bytes(bytes) {
+  let binary = ''
+  for (let index = 0; index < bytes.length; index += 0x8000) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(index, index + 0x8000))
+  }
+  return btoa(binary)
+}
+
+/** Number of bytes a base64 string decodes to, without decoding it. */
+function base64ByteLength(value) {
+  const text = String(value ?? '').replace(/=+$/u, '')
+  if (text === '') return 0
+  return Math.floor(text.length * 3 / 4)
+}
+
+/** Validate an accept list sent by the plugin, defensively. */
+function requireCaptureAccept(value) {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_CAPTURE_DOWNLOAD_ACCEPT_ENTRIES) {
+    throw new Error('accept must contain 1 to ' + String(MAX_CAPTURE_DOWNLOAD_ACCEPT_ENTRIES) + ' MIME types or extensions')
+  }
+  return value.map(entry => {
+    if (typeof entry !== 'string') throw new Error('accept entries must be MIME types or extensions')
+    const trimmed = entry.trim()
+    if (trimmed === '' || trimmed.length > MAX_CAPTURE_DOWNLOAD_ACCEPT_CHARS || /\s/u.test(trimmed)) {
+      throw new Error('accept entries must be MIME types or extensions')
+    }
+    return trimmed
+  })
+}
+
+/** A URL a capture may hand back: http(s), or a blob: URL minted by an http(s) page. */
+function captureCandidateUrl(value) {
+  if (typeof value !== 'string' || value === '') return undefined
+  let url
+  try { url = new URL(value) } catch { return undefined }
+  if (url.protocol === 'http:' || url.protocol === 'https:') {
+    if (url.username !== '' || url.password !== '') return undefined
+    return url.href
+  }
+  if (url.protocol !== 'blob:') return undefined
+  let inner
+  try { inner = new URL(url.pathname) } catch { return undefined }
+  if (inner.protocol !== 'http:' && inner.protocol !== 'https:') return undefined
+  if (inner.username !== '' || inner.password !== '') return undefined
+  return url.href
+}
+
+/** Origin of an http(s) or blob: URL, for the model; never the URL itself. */
+function captureSourceOrigin(value) {
+  if (typeof value !== 'string' || value === '') return ''
+  try {
+    const url = new URL(value)
+    if (url.protocol === 'blob:') {
+      try { return new URL(url.pathname).origin } catch { return '' }
+    }
+    return url.origin
+  } catch {
+    return ''
+  }
+}
+
+/** The Content-Type a network response declared, from its headers or CDP's sniffed mimeType. */
+function networkResponseContentType(response) {
+  const headers = isRecord(response?.headers) ? response.headers : {}
+  const header = headers['content-type'] ?? headers['Content-Type']
+  if (typeof header === 'string' && header !== '') return header
+  return String(response?.mimeType ?? '')
+}
+
+/** The Content-Disposition a network response declared, for the file name. */
+function networkResponseDisposition(response) {
+  const headers = isRecord(response?.headers) ? response.headers : {}
+  const header = headers['content-disposition'] ?? headers['Content-Disposition']
+  return typeof header === 'string' ? header : ''
+}
+
+/** Whether a Chrome download belongs to the clicked tab. Chrome reports -1 for a download it cannot attribute. */
+function downloadBelongsToTab(item, state) {
+  if (Number.isInteger(item?.tabId) && item.tabId >= 0) return item.tabId === state.tabId
+  const referrer = typeof item?.referrer === 'string' ? item.referrer : ''
+  if (referrer === '') return false
+  if (state.tabUrl !== '' && referrer === state.tabUrl) return true
+  return state.tabOrigin !== '' && captureSourceOrigin(referrer) === state.tabOrigin
+}
+
+/** Cancel and erase one Chrome download the capture intercepted. */
+async function discardChromeDownload(id) {
+  try { await chrome.downloads.cancel(id) } catch {}
+  try { await chrome.downloads.erase({ id }) } catch {}
+}
+
+/** Close one tab the captured click opened. */
+async function closeCaptureDownloadTab(tabId) {
+  try { await chrome.tabs.remove(tabId) } catch {}
+}
+
+/** Record one capture candidate, keeping the bounded list. */
+function recordCaptureDownloadCandidate(state, candidate) {
+  if (state.candidates.length < MAX_CAPTURE_DOWNLOAD_CANDIDATES) state.candidates.push(candidate)
+}
+
+/**
+ * Build the capture state and its three Chrome event listeners. Sources are
+ * armed before the click: downloads are intercepted and cancelled on creation,
+ * tabs opened by the click are remembered so their URL can be read, and
+ * network responses with a file type are kept for a body read when they finish.
+ */
+function createCaptureDownloadState({ tabId, tabUrl, tabOrigin, accept }) {
+  const state = {
+    tabId,
+    tabUrl,
+    tabOrigin,
+    accept,
+    candidates: [],
+    navigated: false,
+    spyInstalled: false,
+    lastSpyReadAt: 0,
+    seenUrls: new Set(),
+    openedTabs: new Map(),
+    pendingDiscards: new Set(),
+    responseRequests: new Map(),
+    responseBodies: 0,
+    networkBytes: 0,
+    pendingBodies: new Set(),
+    target: undefined,
+  }
+  state.onDownloadCreated = item => {
+    try {
+      if (!isRecord(item) || !downloadBelongsToTab(item, state)) return
+      if (Number.isSafeInteger(item.id)) state.pendingDiscards.add(discardChromeDownload(item.id))
+      const url = captureCandidateUrl(item.finalUrl || item.url)
+      if (url === undefined) return
+      recordCaptureDownloadCandidate(state, {
+        source: 'url',
+        via: 'download',
+        url,
+        contentType: typeof item.mime === 'string' ? item.mime : '',
+        ...(Number.isSafeInteger(item.fileSize) && item.fileSize > 0 ? { bytes: item.fileSize } : {}),
+        observedAt: Date.now(),
+      })
+    } catch {
+      // A malformed download item must not break the capture window.
+    }
+  }
+  state.onTabCreated = tab => {
+    try {
+      if (!isRecord(tab) || !Number.isSafeInteger(tab.id)) return
+      if (tab.openerTabId !== undefined && tab.openerTabId !== state.tabId) return
+      const known = captureCandidateUrl(tab.pendingUrl) ?? captureCandidateUrl(tab.url)
+      // A tab with no opener and no file URL (an operator's Ctrl+T) is not
+      // ours: only tabs the click opened, or that already load a URL, are
+      // tracked and later closed.
+      if (tab.openerTabId !== state.tabId && known === undefined) return
+      if (!state.openedTabs.has(tab.id)) state.openedTabs.set(tab.id, undefined)
+    } catch {
+      // Ignore a tab event that cannot be read.
+    }
+  }
+  state.onDebuggerEvent = (source, method, eventParams = {}) => {
+    try {
+      if (source?.tabId !== state.tabId) return
+      if (method === 'Page.frameNavigated') {
+        if (eventParams.frame?.parentId === undefined) state.navigated = true
+        return
+      }
+      if (method === 'Page.loadEventFired') {
+        state.navigated = true
+        return
+      }
+      if (method === 'Network.responseReceived') {
+        const requestId = eventParams.requestId
+        if (typeof requestId !== 'string' || state.responseRequests.has(requestId)) return
+        if (state.responseRequests.size >= MAX_CAPTURE_DOWNLOAD_CANDIDATES) return
+        const response = isRecord(eventParams.response) ? eventParams.response : {}
+        const url = captureCandidateUrl(response.url)
+        if (url === undefined) return
+        const contentType = networkResponseContentType(response)
+        // Bodies are only fetched for files the capture could save, so a click's
+        // page loads and analytics responses never cost memory.
+        if (!matchesAccept({ contentType, url }, state.accept)) return
+        state.responseRequests.set(requestId, {
+          requestId,
+          url,
+          status: Number(response.status) || 0,
+          resourceType: String(eventParams.type ?? ''),
+          contentType,
+          contentDisposition: networkResponseDisposition(response),
+          encodedDataLength: 0,
+          observedAt: Date.now(),
+        })
+        return
+      }
+      if (method === 'Network.loadingFinished') {
+        const record = state.responseRequests.get(eventParams.requestId)
+        if (record === undefined) return
+        record.encodedDataLength = Number(eventParams.encodedDataLength) || 0
+        state.responseRequests.delete(record.requestId)
+        const promise = loadCaptureDownloadResponseBody(state, record)
+        state.pendingBodies.add(promise)
+        void promise.finally(() => state.pendingBodies.delete(promise))
+      }
+    } catch {
+      // Debugger events are best-effort; one malformed event must not break the capture.
+    }
+  }
+  return state
+}
+
+/**
+ * Fetch one matching network response's body while the debugger still owns the
+ * request, and record its bytes as a candidate. The body is decoded in the
+ * extension only; the plugin receives base64, never a response URL with a token.
+ */
+async function loadCaptureDownloadResponseBody(state, record) {
+  if (state.responseBodies >= MAX_CAPTURE_DOWNLOAD_RESPONSE_BODIES) return
+  if (state.networkBytes >= MAX_CAPTURE_DOWNLOAD_NETWORK_BYTES) return
+  if (record.encodedDataLength > MAX_FETCH_FILE_BYTES) return
+  state.responseBodies++
+  try {
+    const body = await debuggerCommand(state.target, 'Network.getResponseBody', { requestId: record.requestId })
+    const encoded = typeof body?.body === 'string' ? body.body : ''
+    const base64 = body?.base64Encoded === true ? encoded : encodeBase64Bytes(new TextEncoder().encode(encoded))
+    const bytes = base64ByteLength(base64)
+    if (bytes === 0 || bytes > MAX_FETCH_FILE_BYTES) return
+    state.networkBytes += bytes
+    recordCaptureDownloadCandidate(state, {
+      source: 'bytes',
+      via: 'response',
+      url: record.url,
+      contentType: record.contentType,
+      contentDisposition: record.contentDisposition,
+      base64,
+      bytes,
+      observedAt: record.observedAt,
+    })
+  } catch {
+    // Chrome evicted the body, or the page navigated away: another source may
+    // still capture the file.
+  }
+}
+
+/** Arm every capture source before the click, so nothing it starts is missed. */
+async function armCaptureDownloadSources(state, target) {
+  state.target = target
+  chrome.downloads.onCreated.addListener(state.onDownloadCreated)
+  chrome.tabs.onCreated?.addListener(state.onTabCreated)
+  chrome.debugger.onEvent.addListener(state.onDebuggerEvent)
+  try {
+    await runInFrame(state.tabId, 0, installCaptureDownloadSpy, [], 'MAIN')
+    state.spyInstalled = true
+  } catch {
+    // A page that cannot run injected scripts still has the download, tab, and
+    // network sources.
+  }
+  await debuggerCommand(target, 'Network.enable', {
+    maxTotalBufferSize: MAX_CAPTURE_DOWNLOAD_NETWORK_BYTES,
+    maxResourceBufferSize: MAX_FETCH_FILE_BYTES,
+  })
+  await debuggerCommand(target, 'Page.enable')
+}
+
+/** Disarm every capture source and clean up whatever the click produced. */
+async function disarmCaptureDownloadSources(state) {
+  chrome.downloads.onCreated.removeListener(state.onDownloadCreated)
+  chrome.tabs.onCreated?.removeListener(state.onTabCreated)
+  chrome.debugger.onEvent.removeListener(state.onDebuggerEvent)
+  for (const openedTabId of [...state.openedTabs.keys()]) await closeCaptureDownloadTab(openedTabId)
+  if (state.spyInstalled) {
+    // Only the main world can restore the page's URL.createObjectURL and
+    // anchor click wrappers; an isolated-world assignment would leave them in place.
+    try { await runInFrame(state.tabId, 0, uninstallCaptureDownloadSpy, [], 'MAIN') } catch {}
+  }
+  if (state.pendingDiscards.size > 0) await Promise.allSettled([...state.pendingDiscards])
+  try { await debuggerCommand(state.target, 'Page.disable') } catch {}
+  try { await debuggerCommand(state.target, 'Network.disable') } catch {}
+}
+
+/** Read the page-created blob spy once and record any blob or download anchor it saw. */
+async function collectCaptureDownloadBlobs(state) {
+  if (!state.spyInstalled) return
+  if (Date.now() - state.lastSpyReadAt < CAPTURE_DOWNLOAD_SPY_READ_MS) return
+  state.lastSpyReadAt = Date.now()
+  let snapshot
+  try {
+    // The wrappers live in the page's own world, so read the state there too.
+    snapshot = await runInFrame(state.tabId, 0, readCaptureDownloadSpy, [], 'MAIN')
+  } catch {
+    return
+  }
+  if (!isRecord(snapshot) || snapshot.active !== true) return
+  const anchors = Array.isArray(snapshot.anchors) ? snapshot.anchors : []
+  for (const anchor of anchors) {
+    const url = captureCandidateUrl(anchor?.href)
+    if (url === undefined || state.seenUrls.has(url)) continue
+    state.seenUrls.add(url)
+    if (/^blob:/iu.test(url)) {
+      await collectCaptureDownloadBlob(state, url)
+    } else {
+      recordCaptureDownloadCandidate(state, {
+        source: 'url',
+        via: 'blob-anchor',
+        url,
+        contentType: '',
+        observedAt: Number.isFinite(anchor?.at) ? anchor.at : Date.now(),
+      })
+    }
+  }
+  const blobs = Array.isArray(snapshot.blobs) ? snapshot.blobs : []
+  for (const blob of blobs) {
+    const url = captureCandidateUrl(blob?.url)
+    if (url === undefined || !/^blob:/iu.test(url) || state.seenUrls.has(url)) continue
+    const contentType = typeof blob?.type === 'string' ? blob.type : ''
+    // Reading a large blob costs memory, so skip the ones this capture cannot accept.
+    if (!matchesAccept({ contentType, url }, state.accept)) continue
+    state.seenUrls.add(url)
+    await collectCaptureDownloadBlob(state, url)
+  }
+}
+
+/** Read one page-created blob's bytes inside the page; the model never sees the blob URL. */
+async function collectCaptureDownloadBlob(state, url) {
+  let payload
+  try {
+    payload = await runInFrame(state.tabId, 0, fetchFileAsBase64, [url, MAX_FETCH_FILE_BYTES, 'page'])
+  } catch {
+    return
+  }
+  if (!isRecord(payload) || typeof payload.base64 !== 'string') return
+  const bytes = base64ByteLength(payload.base64)
+  if (bytes === 0) return
+  recordCaptureDownloadCandidate(state, {
+    source: 'bytes',
+    via: 'blob-anchor',
+    url,
+    contentType: typeof payload.contentType === 'string' ? payload.contentType : '',
+    contentDisposition: typeof payload.contentDisposition === 'string' ? payload.contentDisposition : '',
+    base64: payload.base64,
+    bytes,
+    observedAt: Date.now(),
+  })
+}
+
+/** Read the URL of every tab the click opened, then close that tab. */
+async function collectCaptureDownloadTabs(state) {
+  for (const [openedTabId, recorded] of [...state.openedTabs]) {
+    if (recorded !== undefined) continue
+    let tab
+    try {
+      tab = await chrome.tabs.get(openedTabId)
+    } catch {
+      state.openedTabs.delete(openedTabId)
+      continue
+    }
+    const url = captureCandidateUrl(tab?.pendingUrl) ?? captureCandidateUrl(tab?.url)
+    if (url === undefined) continue
+    state.openedTabs.set(openedTabId, { url })
+    recordCaptureDownloadCandidate(state, {
+      source: 'url',
+      via: 'window-open',
+      url,
+      contentType: '',
+      observedAt: Date.now(),
+    })
+    // The URL has been read; the tab the click opened is no longer needed.
+    await closeCaptureDownloadTab(openedTabId)
+  }
+}
+
+/** Read every source once, including any response body still being fetched. */
+async function collectCaptureDownloadCandidates(state) {
+  await collectCaptureDownloadBlobs(state)
+  await collectCaptureDownloadTabs(state)
+  if (state.pendingBodies.size > 0) await Promise.allSettled([...state.pendingBodies])
+}
+
+/** One file can be seen by two sources (an anchor and its download); dedupe by its URL. */
+function captureCandidateKey(candidate) {
+  if (typeof candidate?.url === 'string' && candidate.url !== '') return candidate.url
+  return String(candidate?.via ?? '') + ':' + String(candidate?.contentType ?? '')
+    + ':' + String(candidate?.bytes ?? '')
+}
+
+/** Choose the first acceptable file, and describe the other acceptable files seen. */
+function chooseCapturedDownload(state) {
+  const { selected, also } = selectDownloadCandidate(state.candidates, { accept: state.accept })
+  if (selected === undefined) return undefined
+  const seen = new Set([captureCandidateKey(selected)])
+  const others = []
+  for (const candidate of state.candidates) {
+    if (candidate === selected) continue
+    if (others.length >= MAX_CAPTURE_DOWNLOAD_ALSO) break
+    if (!matchesAccept(candidate, state.accept)) continue
+    const key = captureCandidateKey(candidate)
+    if (seen.has(key)) continue
+    seen.add(key)
+    others.push({
+      via: candidate.via,
+      contentType: typeof candidate.contentType === 'string' ? candidate.contentType : '',
+      ...(Number.isSafeInteger(candidate.bytes) && candidate.bytes >= 0 ? { bytes: candidate.bytes } : {}),
+    })
+  }
+  return { selected, also: others }
+}
+
+/** Shape the extension result for the plugin: bytes or a URL, never both, never a page spy. */
+function capturedDownloadResult(state, choice) {
+  const { selected, also } = choice
+  const result = {
+    captured: true,
+    source: selected.source === 'bytes' ? 'bytes' : 'url',
+    via: selected.via,
+    contentType: typeof selected.contentType === 'string' ? selected.contentType : '',
+    ...(typeof selected.contentDisposition === 'string' && selected.contentDisposition !== ''
+      ? { contentDisposition: selected.contentDisposition } : {}),
+    ...(typeof selected.url === 'string' ? { url: selected.url } : {}),
+    sourceOrigin: captureSourceOrigin(selected.url),
+    navigated: state.navigated,
+    also,
+  }
+  if (selected.source === 'bytes') {
+    result.base64 = selected.base64
+    result.bytes = selected.bytes
+  }
+  return result
+}
+
+/**
+ * Click one element and capture the file the click produces.
+ *
+ * The four sources are armed before the click and disarmed in a finally:
+ * Chrome downloads (cancelled and erased, so nothing lands on the user's
+ * computer), tabs the click opens (their URL read, then the tab closed),
+ * page-created blobs recorded by a main-world spy (bytes read inside the page),
+ * and network responses fetched with Network.getResponseBody. The first
+ * acceptable file completes the capture and the others are reported as `also`.
+ * Returns a URL for the plugin to fetch, or the bytes themselves; a page that
+ * navigates during the capture is reported with navigated: true and a second
+ * call is the expected retry.
+ */
+async function captureDownload(params, signal) {
+  const tabId = requireTabId(params.tabId)
+  const mode = requireClickTarget(params)
+  const timeoutMs = params.timeoutMs ?? DEFAULT_CAPTURE_DOWNLOAD_TIMEOUT_MS
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_CAPTURE_DOWNLOAD_TIMEOUT_MS) {
+    throw new Error('timeoutMs must be an integer between 1 and ' + String(MAX_CAPTURE_DOWNLOAD_TIMEOUT_MS))
+  }
+  const accept = requireCaptureAccept(params.accept)
+  signal?.throwIfAborted()
+  const tab = await chrome.tabs.get(tabId)
+  const tabUrl = typeof tab?.url === 'string' ? tab.url : (typeof tab?.pendingUrl === 'string' ? tab.pendingUrl : '')
+  return withDebugger(tabId, async target => {
+    // Resolve the target before arming: the pointer must land while the capture
+    // is already listening, and resolving can scroll the page.
+    const clickPoint = await resolveClickPoint(params, mode, target)
+    const state = createCaptureDownloadState({ tabId, tabUrl, tabOrigin: captureSourceOrigin(tabUrl), accept })
+    try {
+      await armCaptureDownloadSources(state, target)
+      await dispatchClickAt(target, tabId, clickPoint.x, clickPoint.y, clickPoint.beforePress)
+      const deadline = Date.now() + timeoutMs
+      for (;;) {
+        signal?.throwIfAborted()
+        await collectCaptureDownloadCandidates(state)
+        const choice = chooseCapturedDownload(state)
+        if (choice !== undefined) return capturedDownloadResult(state, choice)
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) {
+          return {
+            captured: false,
+            reason: 'no file within ' + String(timeoutMs) + ' ms',
+            navigated: state.navigated,
+            clicked: true,
+          }
+        }
+        await delay(Math.min(CAPTURE_DOWNLOAD_POLL_MS, remaining), signal ?? new AbortController().signal)
+      }
+    } finally {
+      await disarmCaptureDownloadSources(state)
     }
   })
 }
