@@ -1,4 +1,4 @@
-import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, domainFilterAllows, normalizeDshOrigin } from './origin.js'
+import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, normalizeDshOrigin } from './origin.js'
 import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } from './poi.js'
 
 const AUTHORIZE_PATH = '/dsh-browser-extension/authorize'
@@ -59,6 +59,8 @@ const MAX_ELEMENT_WAIT_TIMEOUT_MS = 25_000
 const MIN_ELEMENT_WAIT_POLL_INTERVAL_MS = 50
 const MAX_ELEMENT_WAIT_POLL_INTERVAL_MS = 2_000
 const MAX_EXPLICIT_WAIT_MS = 25_000
+const DROPDOWN_OPTION_WAIT_MS = 3_000
+const DROPDOWN_VERIFY_WAIT_MS = 1_500
 const MAX_HUMAN_TEXT_CHARS = 2_000
 // Timing values are interaction defaults, not a validated human-typing model
 // and not a way to bypass site automation checks.
@@ -126,6 +128,8 @@ const MAX_NETWORK_COOKIES = 500
 const MAX_CONSOLE_ENTRIES = 200
 const MAX_EXTRACT_ITEMS = 100
 const MAX_EXTRACT_CHARS = 50_000
+const PAGINATION_PAGE_WAIT_MS = 5_000
+const PAGINATION_LIMITS = Object.freeze({ maxRows: 1_000, maxColumns: 30, maxPageChars: 100_000, maxResultChars: 50_000 })
 // Base64 inflates by 4/3, so 10 MB stays below the DSH bridge's 20 MB body limit.
 const MAX_FETCH_FILE_BYTES = 10 * 1024 * 1024
 // A credentialed service-worker retry must be approved by the user in DSH
@@ -151,6 +155,11 @@ const cancelledCommandIds = new Set()
 const completedCommandIds = new Set()
 const tabOperationTails = new Map()
 const activeDebuggerTargets = new Map()
+const browserDialogs = new Map()
+const activeTabOperations = new Map()
+const JAVASCRIPT_DIALOG_TYPES = new Set(['alert', 'confirm', 'prompt', 'beforeunload'])
+const MAX_DIALOG_MESSAGE_CHARS = 1_000
+const MAX_DIALOG_PROMPT_CHARS = 1_000
 const debuggerTargetsNeedingFreshCoordinates = new WeakSet()
 const dragTraceByTab = new Map()
 
@@ -203,7 +212,9 @@ function getBehaviorSettings() {
 }
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== 'local' || changes[BEHAVIOR_SETTINGS_KEY] === undefined) return
+  if (areaName !== 'local') return
+  if (changes[NOTE_CONTEXT_MATCHING_KEY] !== undefined) void refreshOpenNoteLists().catch(() => {})
+  if (changes[BEHAVIOR_SETTINGS_KEY] === undefined) return
   behaviorSettingsCache = normalizeBehaviorSettings(changes[BEHAVIOR_SETTINGS_KEY].newValue)
   behaviorSettingsLoaded = true
   behaviorSettingsLoadTask = undefined
@@ -762,11 +773,17 @@ async function callNodeFunction(target, nodeId, functionDeclaration, args = []) 
   const resolved = await debuggerCommand(target, 'DOM.resolveNode', { nodeId })
   const objectId = resolved.object?.objectId
   if (typeof objectId !== 'string') throw new Error('The selected element cannot be controlled')
+  const result = await callRemoteFunction(target, objectId, functionDeclaration, args.map(value => ({ value })))
+  return result?.value
+}
+
+async function callRemoteFunction(target, objectId, functionDeclaration, args, options = {}) {
   const response = await debuggerCommand(target, 'Runtime.callFunctionOn', {
     objectId,
     functionDeclaration,
-    arguments: args.map(value => ({ value })),
+    arguments: args,
     returnByValue: true,
+    ...options,
   })
   if (response.exceptionDetails !== undefined) {
     const detail = response.exceptionDetails.exception?.description
@@ -774,7 +791,7 @@ async function callNodeFunction(target, nodeId, functionDeclaration, args = []) 
       ?? 'The selected element could not be inspected'
     throw new Error(String(detail))
   }
-  return response.result?.value
+  return response.result
 }
 
 const CLICK_INFO_FUNCTION = `function () {
@@ -817,6 +834,203 @@ const SCROLL_TO_VIEW_FUNCTION = `function () {
       && rect.left < width && rect.top < height,
   }
 }`
+
+/** Resolve the current visible click point of a particular DOM node. */
+async function resolveNodeClickPoint(target, nodeId) {
+  const scrollInfo = await callNodeFunction(target, nodeId, SCROLL_TO_VIEW_FUNCTION)
+  if (!isRecord(scrollInfo) || scrollInfo.visible !== true) {
+    throw new Error('The selected element could not be brought into the viewport')
+  }
+  const info = await callNodeFunction(target, nodeId, CLICK_INFO_FUNCTION)
+  if (!isRecord(info)) throw new Error('The selected element could not be inspected')
+  if (info.disabled === true) throw new Error('The selected element is disabled')
+  if (info.pointerEvents === 'none') throw new Error('The selected element does not receive pointer events')
+  const box = await debuggerCommand(target, 'DOM.getBoxModel', { nodeId })
+  const quad = box?.model?.content ?? box?.model?.border
+  if (!Array.isArray(quad) || quad.length !== 8 || !quad.every(Number.isFinite)) {
+    throw new Error('The selected element has no clickable area')
+  }
+  const x = (quad[0] + quad[2] + quad[4] + quad[6]) / 4
+  const y = (quad[1] + quad[3] + quad[5] + quad[7]) / 4
+  const viewportWidth = Number.isFinite(info.viewportWidth) ? info.viewportWidth : scrollInfo.width
+  const viewportHeight = Number.isFinite(info.viewportHeight) ? info.viewportHeight : scrollInfo.height
+  if (x < 0 || y < 0 || x >= viewportWidth || y >= viewportHeight) {
+    throw new Error('The selected element is outside the viewport after scrolling')
+  }
+  const hitTarget = await callNodeFunction(target, nodeId, CLICK_HIT_TEST_FUNCTION, [x, y])
+  if (hitTarget !== true) throw new Error('The selected element is covered at its click point')
+  debuggerTargetsNeedingFreshCoordinates.delete(target)
+  return { x, y }
+}
+
+/** Runs on the original control and follows its ARIA references to the popup. */
+function inspectCustomDropdown(label, part, expectedElement) {
+  if (!this.isConnected) throw new Error('The dropdown control was replaced')
+  const listbox = this.getAttribute('role') === 'listbox'
+  if (!listbox && this.getAttribute('role') !== 'combobox' && this.getAttribute('aria-haspopup') !== 'listbox') {
+    throw new Error('Select requires a native select, an ARIA combobox with a listbox, or a listbox control')
+  }
+
+  const disabled = element => element.matches(':disabled')
+    || element.closest('[aria-disabled="true"], [inert]') !== null
+  if (disabled(this) || this.getAttribute('aria-readonly') === 'true') {
+    throw new Error('The dropdown control is disabled or read-only')
+  }
+
+  const visible = element => element.closest('[hidden], [aria-hidden="true"], [inert]') === null
+    && element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+  const normalize = value => String(value ?? '').replace(/\s+/gu, ' ').trim()
+  const refs = (element, attr) => normalize(element.getAttribute(attr)).split(' ')
+    .map(id => id && element.getRootNode().getElementById(id)).filter(Boolean)
+  const editable = element => element instanceof HTMLInputElement
+    && ['text', 'search'].includes(element.type) && !element.readOnly
+    && element.getAttribute('aria-readonly') !== 'true' && !disabled(element)
+
+  const popups = [...new Set([...refs(this, 'aria-controls'), ...refs(this, 'aria-owns')])]
+  const boxes = listbox ? [this] : [...new Set(popups.flatMap(popup =>
+    popup.matches('[role="listbox"]') ? [popup] : [...popup.querySelectorAll('[role="listbox"]')]))]
+  const visibleBoxes = boxes.filter(visible)
+  if (visibleBoxes.length > 1) throw new Error('The dropdown is linked to more than one visible listbox')
+  const box = visibleBoxes[0] ?? (boxes.length === 1 ? boxes[0] : undefined)
+  if (box?.getAttribute('aria-multiselectable') === 'true') {
+    throw new Error('Custom dropdown selection requires a single-choice listbox')
+  }
+
+  if (part === 'search' || part === 'checkSearch') {
+    let input = this
+    if (!editable(this) || !visible(this)) {
+      const inputs = [...new Set(popups.flatMap(popup => [...popup.querySelectorAll('input[role="combobox"]')]))]
+        .filter(candidate => editable(candidate) && visible(candidate))
+      if (inputs.length > 1) throw new Error('The popup has more than one editable combobox')
+      input = inputs[0] ?? null
+    }
+    if (part === 'search') return input
+    return input !== null && input === expectedElement && input.getRootNode().activeElement === input
+  }
+
+  const optionLabel = option => normalize(refs(option, 'aria-labelledby').map(node => node.textContent).join(' '))
+    || normalize(option.getAttribute('aria-label')) || normalize(option.innerText || option.textContent)
+  const boxOptions = selector => box ? [...box.querySelectorAll(selector)]
+    .filter(option => option.closest('[role="listbox"]') === box) : []
+  if (part === 'state' || part === 'verify') {
+    const valueText = this.getAttribute('aria-valuetext')
+    const input = this instanceof HTMLInputElement
+    const selected = part === 'verify' ? boxOptions('[role="option"][aria-selected="true"]') : []
+    return {
+      listbox,
+      visible: visible(this),
+      open: this.getAttribute('aria-expanded') === 'true' || visibleBoxes.length === 1,
+      displayedLabel: normalize(valueText ?? (input ? this.value : this.innerText || this.textContent)),
+      editableValue: valueText === null && editable(this),
+      selectedLabel: selected.length === 1 ? optionLabel(selected[0]) : null,
+    }
+  }
+
+  const matches = visibleBoxes.length === 1 && !box.closest('[aria-busy="true"]')
+    && this.getAttribute('aria-busy') !== 'true'
+    ? boxOptions('[role="option"]').filter(option => visible(option) && optionLabel(option) === label) : []
+  if (matches.length > 1) throw new Error('More than one visible option matches the exact label')
+  const option = matches[0] ?? null
+  if (option !== null && disabled(option)) throw new Error('The matching option is disabled')
+  return part === 'checkOption' ? option === expectedElement : option
+}
+
+async function waitForDropdown(read, timeoutMs, signal) {
+  const deadline = Date.now() + timeoutMs
+  const waitSignal = signal ?? new AbortController().signal
+  while (true) {
+    waitSignal.throwIfAborted()
+    const result = await read()
+    waitSignal.throwIfAborted()
+    if (result !== null) return result
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return null
+    await delay(Math.min(remaining, DEFAULT_ELEMENT_WAIT_POLL_INTERVAL_MS), waitSignal)
+  }
+}
+
+async function selectCustomDropdown(target, controlNodeId, { tabId, selector, label, search }, signal) {
+  const exactLabel = typeof label === 'string' ? label.replace(/\s+/gu, ' ').trim() : ''
+  if (exactLabel === '') throw new Error('Custom dropdowns require an exact option label')
+  const objectGroup = 'dsh-dropdown-' + crypto.randomUUID()
+  const functionDeclaration = inspectCustomDropdown.toString()
+  try {
+    const { object } = await debuggerCommand(target, 'DOM.resolveNode', { nodeId: controlNodeId, objectGroup })
+    if (typeof object?.objectId !== 'string') throw new Error('The dropdown control is unavailable')
+
+    const inspect = async (part, { reference = false, elementId } = {}) => {
+      const args = [{ value: exactLabel }, { value: part }]
+      if (elementId !== undefined) args.push({ objectId: elementId })
+      const result = await callRemoteFunction(target, object.objectId, functionDeclaration, args, {
+        objectGroup, returnByValue: !reference,
+      })
+      return reference ? result?.objectId ?? null : result?.value
+    }
+    const click = async (nodeId, ready) => {
+      signal?.throwIfAborted()
+      const { x, y } = await resolveNodeClickPoint(target, nodeId)
+      await dispatchClickAt(target, tabId, x, y, async () => {
+        if (await ready() === false) return false
+        if (await callNodeFunction(target, nodeId, CLICK_HIT_TEST_FUNCTION, [x, y]) !== true) {
+          throw new Error('The dropdown target moved or became covered before the click')
+        }
+        signal?.throwIfAborted()
+        return true
+      })
+    }
+
+    const initial = await inspect('state')
+    if (!initial.visible) throw new Error('The dropdown control is hidden')
+    if (!initial.open) await click(controlNodeId, async () => !(await inspect('state')).open)
+    if (search !== undefined) {
+      const searchId = await waitForDropdown(() => inspect('search', { reference: true }), DROPDOWN_OPTION_WAIT_MS, signal)
+      if (searchId === null) throw new Error('The dropdown has no visible editable combobox for search')
+      const { nodeId } = await debuggerCommand(target, 'DOM.requestNode', { objectId: searchId })
+      signal?.throwIfAborted()
+      await callNodeFunction(target, nodeId, FILL_PREPARE_FUNCTION)
+      for (const character of search) {
+        signal?.throwIfAborted()
+        if (await inspect('checkSearch', { elementId: searchId }) !== true) {
+          throw new Error('Dropdown search lost focus or its field changed. Inspect it before retrying.')
+        }
+        await typeCharacter(target, character, '', 0, FAST_TYPE_SETTINGS, signal)
+      }
+    }
+
+    const optionId = await waitForDropdown(() => inspect('option', { reference: true }), DROPDOWN_OPTION_WAIT_MS, signal)
+    if (optionId === null) throw new Error('No visible option matches the exact label in the dropdown listbox')
+    const { nodeId } = await debuggerCommand(target, 'DOM.requestNode', { objectId: optionId })
+    let before
+    await click(nodeId, async () => {
+      before = await inspect('state')
+      if (await inspect('checkOption', { elementId: optionId }) !== true) {
+        throw new Error('The matching dropdown option changed before the click')
+      }
+      return true
+    })
+
+    const verification = await waitForDropdown(async () => {
+      const state = await inspect('verify')
+      // Editable text can be the search query itself. Require a value change
+      // after the click or a committed ARIA selection.
+      if ((state.listbox || !state.open) && state.selectedLabel !== null) {
+        return state.selectedLabel === exactLabel ? 'aria-selected' : null
+      }
+      if (!state.listbox && !state.open && state.displayedLabel === exactLabel
+        && (!state.editableValue || before.displayedLabel !== exactLabel)) return 'displayed-label'
+      return null
+    }, DROPDOWN_VERIFY_WAIT_MS, signal).catch(() => {
+      signal?.throwIfAborted()
+      return null
+    })
+    if (verification === null) {
+      throw new Error('The dropdown option was clicked, but its selection could not be verified. Inspect the page before retrying.')
+    }
+    return { tabId, selector, selected: [{ label: exactLabel }], verified: true, verification }
+  } finally {
+    await debuggerCommand(target, 'Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
+  }
+}
 
 /** Runs with `this` bound to the selected field; validates it and selects its text. */
 const FILL_PREPARE_FUNCTION = `function () {
@@ -1055,9 +1269,11 @@ async function pollWorker(session, signal) {
         // Dispatch without blocking this worker: take an execution slot, run the
         // command, then release the slot. The worker polls again immediately.
         void (async () => {
-          await acquireCommandSlot()
-          if (cancelledCommandIds.delete(command.id)) {
-            releaseCommandSlot()
+          // Dialog control must reach Chrome even when every normal slot is occupied.
+          const usesSlot = !isBrowserDialogCommand(command?.method)
+          if (usesSlot) await acquireCommandSlot()
+          if (cancelledCommandIds.delete(command.id) || signal.aborted) {
+            if (usesSlot) releaseCommandSlot()
             return
           }
           const commandController = new AbortController()
@@ -1074,7 +1290,7 @@ async function pollWorker(session, signal) {
             cancelledCommandIds.delete(command.id)
             completedCommandIds.add(command.id)
             if (completedCommandIds.size > 512) completedCommandIds.delete(completedCommandIds.values().next().value)
-            releaseCommandSlot()
+            if (usesSlot) releaseCommandSlot()
           }
         })()
       }
@@ -1324,7 +1540,7 @@ function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETT
     extract: { method: 'page.extract', required: ['kind'], allowed: ['kind', 'selector', 'maxItems', 'maxChars'] },
     focus: { method: 'page.focus', required: ['selector'], allowed: ['selector'] },
     blur: { method: 'page.blur', required: ['selector'], allowed: ['selector'] },
-    select: { method: 'page.selectOption', required: ['selector'], allowed: ['selector', 'value', 'label', 'index'] },
+    select: { method: 'page.selectOption', required: ['selector'], allowed: ['selector', 'value', 'label', 'index', 'search'] },
   }
   const steps = params.steps.map((step, index) => {
     if (!isRecord(step) || typeof step.action !== 'string' || !isRecord(step.params)) {
@@ -1560,11 +1776,16 @@ function requireClipboardText(value) {
 }
 
 /** Shared real-pointer click dispatch used by ordinary and saved-point clicks. */
-async function dispatchClickAt(target, tabId, x, y) {
+async function dispatchClickAt(target, tabId, x, y, beforePress) {
+  const signal = activeTabOperations.get(tabId)?.signal
+  signal?.throwIfAborted()
   await visualCursorMove(tabId, x, y, true)
+  signal?.throwIfAborted()
   await debuggerCommand(target, 'Input.dispatchMouseEvent', {
     type: 'mouseMoved', x, y, button: 'none', buttons: 0, modifiers: 0,
   })
+  if (beforePress !== undefined && await beforePress() === false) return
+  signal?.throwIfAborted()
   await debuggerCommand(target, 'Input.dispatchMouseEvent', {
     type: 'mousePressed', x, y, button: 'left', clickCount: 1,
   })
@@ -1577,7 +1798,7 @@ const FORM_REVIEW_TTL_MS = 120_000
 const formReviews = new Map()
 
 // Restoring a pairing from Chrome storage creates a new object for the same session.
-function sameFormReviewPairing(left, right) {
+function sameBrowserPairing(left, right) {
   return Boolean(left && right && left.origin === right.origin && left.sessionToken === right.sessionToken)
 }
 
@@ -1588,7 +1809,7 @@ async function runFormReview(method, params, signal, policy) {
   const now = Date.now()
   const stale = reason => ({ status: 'stale', reason: reason + ' Request a fresh review.' })
   for (const [id, review] of formReviews) {
-    if (id !== params.reviewId && (review.expires <= now || !sameFormReviewPairing(review.session, session))) formReviews.delete(id)
+    if (id !== params.reviewId && (review.expires <= now || !sameBrowserPairing(review.session, session))) formReviews.delete(id)
   }
   if (!session) return stale('The browser pairing is no longer active.')
   if (prepare && formReviews.size >= 32) throw new Error('Too many pending form reviews')
@@ -1597,7 +1818,7 @@ async function runFormReview(method, params, signal, policy) {
   if (!prepare) {
     if (!review || review.tabId !== tabId) return stale('The extension no longer holds this pending review.')
     formReviews.delete(reviewId)
-    if (!sameFormReviewPairing(review.session, session)) return stale('The browser pairing changed.')
+    if (!sameBrowserPairing(review.session, session)) return stale('The browser pairing changed.')
     if (review.expires <= now) return stale('The review expired before the click.')
   }
 
@@ -1614,9 +1835,10 @@ async function runFormReview(method, params, signal, policy) {
     if (tab.url !== review.url) return stale('The tab URL changed.')
     if (!frame?.documentId) return stale('Chrome could no longer identify the reviewed document.')
     if (frame.documentId !== review.documentId) return stale('The reviewed document was replaced.')
+    await enableTabDialogEvents(tabId, signal)
   }
   signal?.throwIfAborted()
-  if (!sameFormReviewPairing(activeSession, session)) return stale('The browser pairing changed.')
+  if (!sameBrowserPairing(activeSession, session)) return stale('The browser pairing changed.')
   const expires = prepare ? now + FORM_REVIEW_TTL_MS : review.expires
   const [injection] = await chrome.scripting.executeScript({
     target: prepare ? { tabId, frameIds: [0] } : { tabId, documentIds: [review.documentId] },
@@ -1629,7 +1851,7 @@ async function runFormReview(method, params, signal, policy) {
     if (injection.result?.status === 'dispatched') return injection.result
     return stale(injection.result?.reason ?? 'The reviewed document could no longer be checked.')
   }
-  if (!sameFormReviewPairing(activeSession, session) || !injection?.documentId || !injection.result?.fields) {
+  if (!sameBrowserPairing(activeSession, session) || !injection?.documentId || !injection.result?.fields) {
     throw new Error('Could not stage the top-level form')
   }
   formReviews.set(reviewId, { tabId, documentId: injection.documentId, url: tab.url, session, expires })
@@ -1725,24 +1947,114 @@ function formReviewPayload(prepare, id, expires, expectedUrl, buttonSelector, se
   }
 }
 
+function isBrowserDialogCommand(method) {
+  return method === 'page.dialogInspect' || method === 'page.dialogRespond'
+}
+
+function onBrowserDialogEvent(source, method, params) {
+  const tabId = source.tabId
+  const target = activeDebuggerTargets.get(tabId)
+  if (target === undefined || source.sessionId !== undefined) return
+  if (method === 'Page.javascriptDialogClosed') {
+    browserDialogs.delete(tabId)
+    return
+  }
+  if (method !== 'Page.javascriptDialogOpening' || activeSession === undefined
+    || !JAVASCRIPT_DIALOG_TYPES.has(params?.type)) return
+
+  let origin = ''
+  try {
+    const url = new URL(params.url)
+    if (url.origin !== 'null') origin = url.origin
+  } catch {}
+  const message = typeof params.message === 'string' ? params.message : ''
+  const info = {
+    id: crypto.randomUUID(),
+    type: params.type,
+    origin,
+    message: message.slice(0, MAX_DIALOG_MESSAGE_CHARS),
+    ...(message.length > MAX_DIALOG_MESSAGE_CHARS ? { messageTruncated: true } : {}),
+  }
+  browserDialogs.set(tabId, { info, target, session: activeSession, responding: false })
+  activeTabOperations.get(tabId)?.onDialog(info.id)
+}
+
+async function runBrowserDialogCommand(method, params, signal) {
+  const tabId = requireTabId(params.tabId)
+  const dialog = browserDialogs.get(tabId)
+  const respond = method === 'page.dialogRespond'
+  const closed = { tabId, status: 'closed' }
+  const isCurrent = () => dialog !== undefined && browserDialogs.get(tabId) === dialog
+    && activeDebuggerTargets.get(tabId) === dialog.target && sameBrowserPairing(dialog.session, activeSession)
+
+  if (!isCurrent() || ((respond || params.dialogId !== undefined) && dialog.info.id !== params.dialogId)) return closed
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+  const policy = await getDomainFilter()
+  signal?.throwIfAborted()
+  if (!tab || !isCurrent()) return closed
+  requireTabDomainAccess(policy, tab)
+
+  if (dialog.responding) return { tabId, status: 'response_started' }
+  if (!respond) return { tabId, status: 'open', dialog: dialog.info }
+
+  const { accept, promptText } = params
+  if (typeof accept !== 'boolean' || (dialog.info.type === 'alert' && !accept)) {
+    throw new Error('Invalid action for this browser dialog')
+  }
+  const needsText = dialog.info.type === 'prompt' && accept
+  if (needsText ? typeof promptText !== 'string' || promptText.length > MAX_DIALOG_PROMPT_CHARS : promptText !== undefined) {
+    throw new Error('Invalid text for this browser dialog')
+  }
+  dialog.responding = true
+  await debuggerCommand(dialog.target, 'Page.handleJavaScriptDialog', { accept, ...(needsText ? { promptText } : {}) })
+  if (browserDialogs.get(tabId) === dialog) browserDialogs.delete(tabId)
+  return { tabId, status: accept ? 'accepted' : 'dismissed' }
+}
+
 function executeBrowserOperation(method, params, signal) {
+  if (isBrowserDialogCommand(method)) return runBrowserDialogCommand(method, params, signal)
   const tabId = Number.isSafeInteger(params?.tabId) ? params.tabId : undefined
   if (tabId === undefined) return executeBrowserOperationNow(method, params, signal)
+
+  const pending = browserDialogs.get(tabId)
+  if (pending) return Promise.resolve({ blockedByDialog: pending.info.id })
+
+  let reportDialog
+  const interrupted = new Promise(resolve => { reportDialog = resolve })
   const previous = tabOperationTails.get(tabId) ?? Promise.resolve()
-  const current = previous.then(() => {
+  const current = previous.then(async () => {
     signal?.throwIfAborted()
-    return executeBrowserOperationNow(method, params, signal)
+    const pending = browserDialogs.get(tabId)
+    if (pending) return { blockedByDialog: pending.info.id }
+
+    const controller = new AbortController()
+    const operationSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+    activeTabOperations.set(tabId, {
+      signal: operationSignal,
+      onDialog(id) {
+        reportDialog({ blockedByDialog: id })
+        controller.abort(new Error('A browser dialog interrupted this action'))
+      },
+    })
+    try {
+      return await executeBrowserOperationNow(method, params, operationSignal)
+    } finally {
+      activeTabOperations.delete(tabId)
+    }
   })
+  // Let DSH ask the user while Chrome finishes the call that opened the dialog.
+  // Keep ordinary same-tab operations serialized until that call settles.
   const tail = current.then(() => {}, () => {})
   tabOperationTails.set(tabId, tail)
   void tail.then(() => {
     if (tabOperationTails.get(tabId) === tail) tabOperationTails.delete(tabId)
   })
-  return current
+  return Promise.race([current, interrupted])
 }
 
 async function executeBrowserOperationNow(method, params, signal) {
   const policy = await getDomainFilter()
+  signal?.throwIfAborted()
   if (policy.mode === 'off' || !Number.isSafeInteger(params.tabId)) {
     return dispatchBrowserOperation(method, params, signal, policy)
   }
@@ -1789,6 +2101,8 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       return captureConsole(params, signal)
     case 'page.extract':
       return extractPage(params)
+    case 'page.extractPaginatedTable':
+      return extractPaginatedTable(params, signal, policy)
     case 'page.focus':
     case 'page.blur': {
       const tabId = requireTabId(params.tabId)
@@ -1809,10 +2123,15 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       const selector = requireCssSelector(params.selector)
       const matchCount = ['value', 'label', 'index'].filter(key => params[key] !== undefined).length
       if (matchCount !== 1) throw new Error('Provide exactly one of value, label, or index')
+      if (params.search !== undefined && (typeof params.search !== 'string' || params.search.trim() === ''
+        || params.search.length > 200 || /[\u0000-\u001f\u007f]/u.test(params.search))) {
+        throw new Error('search must be 1 to 200 characters of single-line text')
+      }
       return withDebugger(tabId, async target => {
         const nodeId = await querySelectorNode(target, selector)
-        const result = await callNodeFunction(target, nodeId, `function (value, label, index) {
-          if (!(this instanceof HTMLSelectElement)) throw new Error('The selected element is not a select control')
+        const result = await callNodeFunction(target, nodeId, `function (value, label, index, hasSearch) {
+          if (!(this instanceof HTMLSelectElement)) return null
+          if (hasSearch) throw new Error('search requires an editable custom combobox')
           const options = Array.from(this.options)
           let matches
           if (index !== undefined && index !== null) {
@@ -1835,7 +2154,8 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           this.dispatchEvent(new Event('input', { bubbles: true }))
           this.dispatchEvent(new Event('change', { bubbles: true }))
           return Array.from(this.selectedOptions, option => ({ value: option.value, label: option.label }))
-        }`, [params.value ?? null, params.label ?? null, params.index ?? null])
+        }`, [params.value ?? null, params.label ?? null, params.index ?? null, params.search !== undefined])
+        if (result === null) return selectCustomDropdown(target, nodeId, params, signal)
         return { tabId, selector, selected: result }
       })
     }
@@ -1892,6 +2212,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     }
     case 'tabs.close': {
       const tabId = requireTabId(params.tabId)
+      await enableTabDialogEvents(tabId, signal)
       await chrome.tabs.remove(tabId)
       return { tabId, closed: true }
     }
@@ -2144,6 +2465,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       const tabId = requireTabId(params.tabId)
       const url = httpUrl(params.url)
       requireDomainAccess(policy, url)
+      await enableTabDialogEvents(tabId, signal)
       const tab = await navigateTabAndWait(tabId, url, signal)
       requireTabDomainAccess(policy, tab)
       return { tabId, url: tab.url ?? url, title: tab.title ?? '', loaded: true }
@@ -2153,6 +2475,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     case 'page.reload': {
       const tabId = requireTabId(params.tabId)
       const action = method === 'page.back' ? 'back' : method === 'page.forward' ? 'forward' : 'reload'
+      await enableTabDialogEvents(tabId, signal)
       const { tab, navigationObserved, navigationMethod } = await historyTabAndWait(tabId, action, signal, policy)
       requireTabDomainAccess(policy, tab)
       return {
@@ -2680,29 +3003,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         let y = params.y
         if (hasSelector) {
           const nodeId = await querySelectorNode(target, params.selector)
-          const scrollInfo = await callNodeFunction(target, nodeId, SCROLL_TO_VIEW_FUNCTION)
-          if (!isRecord(scrollInfo) || scrollInfo.visible !== true) {
-            throw new Error('The selected element could not be brought into the viewport')
-          }
-          const info = await callNodeFunction(target, nodeId, CLICK_INFO_FUNCTION)
-          if (!isRecord(info)) throw new Error('The selected element could not be inspected')
-          if (info.disabled === true) throw new Error('The selected element is disabled')
-          if (info.pointerEvents === 'none') throw new Error('The selected element does not receive pointer events')
-          const box = await debuggerCommand(target, 'DOM.getBoxModel', { nodeId })
-          const quad = box?.model?.content ?? box?.model?.border
-          if (!Array.isArray(quad) || quad.length !== 8 || !quad.every(Number.isFinite)) {
-            throw new Error('The selected element has no clickable area')
-          }
-          x = (quad[0] + quad[2] + quad[4] + quad[6]) / 4
-          y = (quad[1] + quad[3] + quad[5] + quad[7]) / 4
-          const viewportWidth = Number.isFinite(info.viewportWidth) ? info.viewportWidth : scrollInfo.width
-          const viewportHeight = Number.isFinite(info.viewportHeight) ? info.viewportHeight : scrollInfo.height
-          if (x < 0 || y < 0 || x >= viewportWidth || y >= viewportHeight) {
-            throw new Error('The selected element is outside the viewport after scrolling')
-          }
-          const hitTarget = await callNodeFunction(target, nodeId, CLICK_HIT_TEST_FUNCTION, [x, y])
-          if (hitTarget !== true) throw new Error('The selected element is covered at its click point')
-          debuggerTargetsNeedingFreshCoordinates.delete(target)
+          const point = await resolveNodeClickPoint(target, nodeId)
+          x = point.x
+          y = point.y
         } else {
           if (debuggerTargetsNeedingFreshCoordinates.has(target)) {
             throw new Error('Chrome changed the page viewport when browser control connected. Take a fresh screenshot or use a CSS selector, then retry.')
@@ -2991,14 +3294,11 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
 async function getDomainFilter() {
   await ensureTrustedLocalStorage()
   const stored = (await chrome.storage.local.get(DOMAIN_FILTER_KEY))[DOMAIN_FILTER_KEY]
-  if (stored === undefined || stored?.mode === 'off') return { mode: 'off', domains: [] }
-  if (['whitelist', 'blacklist'].includes(stored?.mode) && Array.isArray(stored.domains)
-    && stored.domains.every(domain => typeof domain === 'string' && domain !== '')) return stored
-  throw new Error('The browser domain filter is invalid. Save it again in the extension Settings.')
+  return compileDomainFilter(stored)
 }
 
 function requireDomainAccess(policy, url) {
-  if (!domainFilterAllows(policy, url)) throw domainFilterError(policy)
+  if (!policy.allows(url)) throw domainFilterError(policy)
 }
 
 function domainFilterError(policy) {
@@ -3006,7 +3306,7 @@ function domainFilterError(policy) {
 }
 
 function tabDomainAllows(policy, tab) {
-  return domainFilterAllows(policy, tab.url) && (!tab.pendingUrl || domainFilterAllows(policy, tab.pendingUrl))
+  return policy.allows(tab.url) && (!tab.pendingUrl || policy.allows(tab.pendingUrl))
 }
 
 function requireTabDomainAccess(policy, tab) {
@@ -3016,11 +3316,13 @@ function requireTabDomainAccess(policy, tab) {
 async function withDomainTabAccess(tabId, policy, signal, operation, closesTab = false) {
   const controller = new AbortController()
   const guardedSignal = signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal])
-  const onCommitted = ({ tabId: changedTabId, frameId, url, documentLifecycle }) => {
+  const onNavigation = ({ tabId: changedTabId, frameId, url, documentLifecycle }) => {
     if (changedTabId !== tabId || frameId !== 0 || (documentLifecycle && documentLifecycle !== 'active')) return
-    if (!domainFilterAllows(policy, url)) controller.abort(domainFilterError(policy))
+    if (!policy.allows(url)) controller.abort(domainFilterError(policy))
   }
-  chrome.webNavigation.onCommitted.addListener(onCommitted)
+  const { onCommitted, onHistoryStateUpdated, onReferenceFragmentUpdated } = chrome.webNavigation
+  const navigationEvents = [onCommitted, onHistoryStateUpdated, onReferenceFragmentUpdated]
+  for (const event of navigationEvents) event.addListener(onNavigation)
   try {
     requireTabDomainAccess(policy, await chrome.tabs.get(tabId))
     guardedSignal.throwIfAborted()
@@ -3032,7 +3334,7 @@ async function withDomainTabAccess(tabId, policy, signal, operation, closesTab =
     controller.signal.throwIfAborted()
     throw error
   } finally {
-    chrome.webNavigation.onCommitted.removeListener(onCommitted)
+    for (const event of navigationEvents) event.removeListener(onNavigation)
   }
 }
 
@@ -3161,9 +3463,10 @@ function historyTabAndWait(tabId, action, signal, policy) {
       return
     }
     Promise.resolve(operation).catch(async error => {
+      signal?.throwIfAborted()
       if (action === 'reload' || guardedHistory) throw error
       try {
-        const historyResult = await navigateHistoryViaDebugger(tabId, action)
+        const historyResult = await navigateHistoryViaDebugger(tabId, action, policy, signal)
         navigationObserved = true
         navigationMethod = 'cdp-history'
         return historyResult
@@ -3208,8 +3511,21 @@ async function navigateHistoryViaDebugger(tabId, action, policy = { mode: 'off' 
   })
 }
 
+async function enableTabDialogEvents(tabId, signal) {
+  if (!activeDebuggerTargets.has(tabId)) {
+    const tab = await chrome.tabs.get(tabId)
+    signal?.throwIfAborted()
+    // Keep Chrome's ordinary navigation and form behavior available on tabs
+    // where Chrome refuses a debugger attachment.
+    if (/^https?:\/\//u.test(tab.url ?? '')) await withDebugger(tabId, () => {}).catch(() => {})
+  }
+  signal?.throwIfAborted()
+}
+
 async function withDebugger(tabIdValue, operation) {
   const tabId = requireTabId(tabIdValue)
+  const signal = activeTabOperations.get(tabId)?.signal
+  signal?.throwIfAborted()
   const traceId = dragTraceByTab.get(tabId)
   const existing = activeDebuggerTargets.get(tabId)
   if (existing !== undefined) {
@@ -3224,18 +3540,24 @@ async function withDebugger(tabIdValue, operation) {
   if (traceId !== undefined) logDragTrace(traceId, 'debugger-attach-finished', { elapsedMs: Math.round(performance.now() - attachStartedAt) })
   activeDebuggerTargets.set(tabId, target)
   try {
+    await debuggerCommand(target, 'Page.enable')
     await waitForStableViewport(target)
   } catch (error) {
-    if (activeDebuggerTargets.get(tabId) === target) activeDebuggerTargets.delete(tabId)
+    if (activeDebuggerTargets.get(tabId) === target) {
+      activeDebuggerTargets.delete(tabId)
+      browserDialogs.delete(tabId)
+    }
     await chrome.debugger.detach(target).catch(() => {})
     throw error
   }
+  signal?.throwIfAborted()
   return operation(target)
 }
 
 async function detachAllDebuggerTargets() {
   const targets = [...activeDebuggerTargets.values()]
   activeDebuggerTargets.clear()
+  browserDialogs.clear()
   await Promise.all(targets.map(target => chrome.debugger.detach(target).catch(() => {})))
 }
 
@@ -3638,8 +3960,9 @@ function publicPoiEntry(entry) {
   }
 }
 
-function collectPois(stored, address, scope = 'domain') {
+function collectPois(stored, address, scope = 'domain', policy) {
   const pages = Object.entries(stored).filter(([key, page]) => {
+    if (policy && !policy.allows(page.originalUrl ?? page.pageUrl)) return false
     if (address === undefined) return true
     return key === address.pageKey || (scope === 'domain' && page.site === address.site)
   })
@@ -3738,16 +4061,14 @@ async function readPois(params, policy) {
   const scope = params.scope === undefined ? 'domain' : params.scope
   if (!['domain', 'page', 'all'].includes(scope)) throw new Error('scope must be domain, page, or all')
   let tabId
-  let all
-  if (scope === 'all') {
-    all = collectPois(await readPoiStore()).filter(point => domainFilterAllows(policy, point.pageUrl))
-  } else {
+  let address
+  if (scope !== 'all') {
     tabId = requireTabId(params.tabId)
     const tab = await chrome.tabs.get(tabId)
-    const address = await elementNoteAddress(tab.url)
+    address = await elementNoteAddress(tab.url)
     if (address === undefined) throw new Error('Points of interest are available on HTTP and HTTPS pages')
-    all = collectPois(await readPoiStore(), address, scope)
   }
+  const all = collectPois(await readPoiStore(), address, scope, policy)
   const points = all.slice(offset, offset + limit).map(publicPoiEntry)
   const result = { scope, total: all.length, points }
   if (tabId !== undefined) result.tabId = tabId
@@ -4390,11 +4711,128 @@ async function elementNoteAddress(rawUrl) {
   }
 }
 
+const NOTE_TRACKING_PARAMS = new Set([
+  'utm_source', 'utm_medium', 'utm_campaign', 'utm_id', 'utm_term', 'utm_content',
+  'utm_source_platform', 'utm_creative_format', 'utm_marketing_tactic',
+  'gclid', 'dclid', 'gbraid', 'wbraid', 'fbclid', 'msclkid', 'ttclid',
+])
+let noteRedirectTail = Promise.resolve()
+
+/** Drop known tracking fields while keeping the page's path, route, and identifying query. */
+function normalizedNoteUrl(rawUrl) {
+  let url
+  try { url = new URL(rawUrl) } catch { return undefined }
+  if (!['http:', 'https:'].includes(url.protocol)) return undefined
+  url.username = ''
+  url.password = ''
+  const fields = url.search.slice(1).split('&')
+  const stable = fields.filter(field => !NOTE_TRACKING_PARAMS.has(field.split('=', 1)[0].toLowerCase())
+    && !/^(?:zx|_)=[0-9]+$/u.test(field))
+  if (stable.length !== fields.length) url.search = stable.join('&')
+  return url
+}
+
+function pageNoteAddress(rawUrl) {
+  return elementNoteAddress(normalizedNoteUrl(rawUrl)?.href)
+}
+
+function noteRedirectKey(tabId) {
+  return 'dshNoteRedirect:' + tabId
+}
+
+function rememberNoteRedirect({ tabId, frameId, requestId, url, redirectUrl }) {
+  if (!Number.isInteger(tabId) || tabId < 0 || frameId !== 0 || typeof requestId !== 'string') return
+  const source = normalizedNoteUrl(url)
+  const target = normalizedNoteUrl(redirectUrl)
+  if (!source || !target || source.origin === target.origin || source.port !== target.port
+    || source.hostname.replace(/^www\./u, '') !== target.hostname.replace(/^www\./u, '')
+    || source.pathname !== target.pathname || source.search !== target.search || source.hash !== target.hash
+    || (source.protocol !== target.protocol && !(source.protocol === 'http:' && target.protocol === 'https:'))) return
+
+  // Keep only the destination page hash and the verified source origins for this tab.
+  const key = noteRedirectKey(tabId)
+  const write = noteRedirectTail.then(async () => {
+    const [from, to, pending] = await Promise.all([
+      elementNoteAddress(source.href), elementNoteAddress(target.href), chrome.storage.session.get(key),
+    ])
+    const previous = pending[key]
+    const chain = previous?.requestId === requestId && previous.target === from.pageKey ? previous.origins : []
+    const origins = [...new Set([...chain, source.origin])].slice(-8)
+    await chrome.storage.session.set({ [key]: { requestId, target: to.pageKey, origins } })
+  })
+  noteRedirectTail = write.catch(() => {})
+  return write
+}
+
+function clearNoteRedirectOnNavigation(tabId, url) {
+  const key = noteRedirectKey(tabId)
+  const write = noteRedirectTail.then(async () => {
+    const redirect = (await chrome.storage.session.get(key))[key]
+    if (redirect && redirect.target !== (await pageNoteAddress(url))?.pageKey) {
+      await chrome.storage.session.remove(key)
+    }
+  })
+  noteRedirectTail = write.catch(() => {})
+  return write
+}
+
+async function noteLocationUrls(address, tabId) {
+  const urls = new Set([address.originalUrl])
+  await noteRedirectTail
+  const key = noteRedirectKey(tabId)
+  const redirect = (await chrome.storage.session.get(key))[key]
+  if (redirect?.target === address.pageKey) {
+    const url = new URL(address.originalUrl)
+    for (const origin of redirect.origins) urls.add(origin + url.pathname + url.search + url.hash)
+  }
+  return urls
+}
+
+async function noteContextMatchingEnabled() {
+  await ensureTrustedLocalStorage()
+  const stored = await chrome.storage.local.get(NOTE_CONTEXT_MATCHING_KEY)
+  return stored[NOTE_CONTEXT_MATCHING_KEY] === true
+}
+
+function noteReference(entry) {
+  return { id: entry.id, xpath: entry.xpath }
+}
+
+function requireNoteReference(message) {
+  const xpath = requireNoteXPath(message.xpath)
+  const id = message.id
+  if (id !== undefined && (typeof id !== 'string' || !/^[a-f0-9-]{36}$/u.test(id))) throw new Error('Invalid note ID')
+  return { id, xpath }
+}
+
+function findNoteEntry(entries, { id, xpath }) {
+  return id === undefined ? entries.find(entry => entry.id === undefined && entry.xpath === xpath)
+    : entries.find(entry => entry.id === id)
+}
+
+function sameNoteAnchor(a, b) {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+}
+
+async function readSelectedNoteAnchor(value, sender) {
+  if (!isRecord(value) || typeof value.tag !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/iu.test(value.tag)) return undefined
+  const fields = [['role', 64], ['label', 120], ['heading', 120], ['elementId', 120], ['name', 120], ['kind', 300]]
+  const anchor = { tag: value.tag }
+  for (const [key, max] of fields) {
+    const text = value[key]
+    if (typeof text !== 'string' || text.length > max) return undefined
+    anchor[key] = text
+  }
+  if (!anchor.label && !anchor.elementId && !anchor.name) return undefined
+  if (sender.frameId !== 0) anchor.frame = (await elementNoteAddress(sender.url))?.pageUrl ?? null
+  return anchor
+}
+
 function noteEntries(page) {
   return Array.isArray(page) ? page : page?.notes ?? []
 }
 
-function collectElementNotes(stored, address, scope = 'domain') {
+function collectElementNotes(stored, address, scope = 'domain', policy) {
   const pages = Object.entries(stored).filter(([key, page]) => {
     if (address === undefined) return true
     return key === address.pageKey || (scope === 'domain' && page.site === address.site)
@@ -4408,16 +4846,21 @@ function collectElementNotes(stored, address, scope = 'domain') {
   return pages.flatMap(([pageKey, page]) => {
     const onCurrentPage = pageKey === address?.pageKey
     const meta = onCurrentPage ? address : page
-    return noteEntries(page).map(({ xpath, note, x, y }) => ({
-      pageKey, xpath, note, x, y, pageUrl: meta.pageUrl ?? null, canOpen: meta.canOpen === true, onCurrentPage,
-    }))
+    return noteEntries(page)
+      .filter(entry => !policy || policy.allows(entry.sourceUrl ?? page.originalUrl ?? page.pageUrl))
+      .map(({ id, xpath, note, x, y, anchor }) => ({
+        pageKey, ...(id === undefined ? {} : { id }), xpath, note, x, y,
+        ...(anchor === undefined ? {} : { anchor }),
+        pageUrl: meta.pageUrl ?? null, canOpen: meta.canOpen === true, onCurrentPage,
+      }))
   })
 }
 
 function collectMasterElementNotes(stored) {
-  return collectElementNotes(stored).map(entry => {
+  return collectElementNotes(stored).map(({ anchor, ...entry }) => {
     const page = stored[entry.pageKey]
-    return { ...entry, site: page.site ?? null, originalUrl: page.originalUrl ?? null }
+    const saved = findNoteEntry(noteEntries(page), entry)
+    return { ...entry, site: page.site ?? null, originalUrl: saved?.sourceUrl ?? page.originalUrl ?? null }
   })
 }
 
@@ -4435,17 +4878,35 @@ async function readElementNotes(params, policy) {
   const scope = params.scope === undefined ? 'domain' : params.scope
   if (!['domain', 'page', 'all'].includes(scope)) throw new Error('scope must be domain, page, or all')
   let tabId
+  let tabUrl
   let all
   if (scope === 'all') {
-    all = collectElementNotes(await readNoteStore()).filter(note => domainFilterAllows(policy, note.pageUrl))
+    all = collectElementNotes(await readNoteStore(), undefined, scope, policy)
   } else {
     tabId = requireTabId(params.tabId)
     const tab = await chrome.tabs.get(tabId)
-    const address = await elementNoteAddress(tab.url)
+    tabUrl = tab.url
+    const address = await pageNoteAddress(tabUrl)
     if (address === undefined) throw new Error('Element notes are available on HTTP and HTTPS pages')
-    all = collectElementNotes(await readNoteStoreForAddress(address), address, scope)
+    all = collectElementNotes(await readNoteStoreForAddress(address, tab), address, scope, policy)
   }
-  const notes = all.slice(offset, offset + limit)
+  const batch = all.slice(offset, offset + limit)
+  const checkContext = tabId !== undefined && batch.some(entry => entry.onCurrentPage && entry.anchor)
+    && await noteContextMatchingEnabled()
+  // Resolve only notes in this result that belong to the exact current page.
+  const targets = checkContext ? await runInFrame(tabId, 0, startElementNoteView, [{
+    mode: 'resolve', expectedUrl: tabUrl,
+    notes: batch.map(({ xpath, onCurrentPage, anchor }) => ({ xpath, onCurrentPage, anchor })),
+  }]).catch(() => null) : null
+  const notes = batch.map(({ anchor, ...entry }, index) => {
+    if (!checkContext || !entry.onCurrentPage || !anchor) return entry
+    const { x, y, ...note } = entry
+    const target = targets?.[index]
+    const targetStatus = target?.status ?? 'unavailable'
+    if (targetStatus === 'matched') return { ...note, targetStatus, x: target.x, y: target.y }
+    if (targetStatus === 'suggested') return { ...note, targetStatus, suggestedXPath: target.xpath }
+    return { ...note, targetStatus }
+  })
   const result = { scope, total: all.length, notes, notesHtml: formatElementNotes(notes) }
   if (tabId !== undefined) result.tabId = tabId
   if (offset + notes.length < all.length) result.nextOffset = offset + notes.length
@@ -4457,7 +4918,10 @@ function formatElementNotes(notes) {
     .replaceAll('>', '&gt;').replace(/-{2,}/g, hyphens => '&#45;'.repeat(hyphens.length))
   return [
     '<!--- #-DSH-Chrome-Controller-Notes-# --->',
-    ...notes.map(({ xpath, note }) => '<!--- ' + escapeComment(xpath) + ' = ' + escapeComment(note) + ' --->'),
+    ...notes.map(({ xpath, note, targetStatus }) => {
+      const locator = targetStatus === undefined || targetStatus === 'matched' ? xpath : '[Note target ' + targetStatus + '. Check Page Notes.]'
+      return '<!--- ' + escapeComment(locator) + ' = ' + escapeComment(note) + ' --->'
+    }),
     '<!--- ##-DSH-Chrome-Controller-Notes-## --->',
   ].join('\n')
 }
@@ -4474,14 +4938,36 @@ function writeNoteStore(mutate) {
   return write
 }
 
-async function readNoteStoreForAddress(address) {
+async function readNoteStoreForAddress(address, tab) {
   const stored = await readNoteStore()
-  const page = stored[address.pageKey]
-  if (page === undefined || page.originalUrl !== undefined) return stored
+  if (Object.keys(stored).length === 0) return stored
+  const urls = await noteLocationUrls(address, tab.id)
+  const legacyKeys = new Map()
+  if (Object.values(stored).some(page => typeof page?.originalUrl !== 'string')) {
+    for (const legacy of await Promise.all([tab.url, ...urls].map(elementNoteAddress))) {
+      if (legacy !== undefined) legacyKeys.set(legacy.pageKey, legacy.originalUrl)
+    }
+  }
+
+  const aliases = current => Object.entries(current).flatMap(([key, page]) => {
+    if (key === address.pageKey) return []
+    const sourceUrl = page?.originalUrl ?? legacyKeys.get(key)
+    return urls.has(normalizedNoteUrl(sourceUrl)?.href) ? [{ key, page, sourceUrl }] : []
+  })
+  const needsAddress = current => current[address.pageKey] !== undefined && current[address.pageKey].originalUrl === undefined
+  if (aliases(stored).length === 0 && !needsAddress(stored)) return stored
+
   return writeNoteStore(current => {
-    const existing = current[address.pageKey]
-    if (existing === undefined || existing.originalUrl !== undefined) return false
-    current[address.pageKey] = { ...address, notes: noteEntries(existing) }
+    const moved = aliases(current)
+    if (moved.length === 0 && !needsAddress(current)) return false
+    const notes = [...noteEntries(current[address.pageKey])]
+    for (const { key, page, sourceUrl } of moved) {
+      for (const note of noteEntries(page)) {
+        notes.push({ ...note, id: note.id ?? crypto.randomUUID(), sourceUrl: note.sourceUrl ?? sourceUrl })
+      }
+      delete current[key]
+    }
+    current[address.pageKey] = { ...address, notes }
     return true
   })
 }
@@ -4510,22 +4996,42 @@ function updateElementNote(draft, action, note) {
   return writeNoteStore(stored => {
     const page = stored[draft.pageKey]
     const current = noteEntries(page)
-    const remaining = current.filter(entry => entry.xpath !== draft.xpath)
-    if (action === 'save') {
-      if (draft.savedOnly && remaining.length === current.length) throw new Error('This note has already been removed')
-      if (remaining.length >= 30) throw new Error('This page has 30 notes. Remove an existing note before adding another.')
+    const existing = draft.ref === undefined ? undefined : findNoteEntry(current, draft.ref)
+    const remaining = current.filter(entry => entry !== existing)
+    if (action === 'save' || action === 'reattach') {
+      if (!existing && (draft.savedOnly || action === 'reattach')) throw new Error('This note has already been removed')
+      if (!existing && draft.picked && current.some(entry => entry.xpath === draft.xpath
+        && (!draft.contextMatching || entry.anchor === undefined || sameNoteAnchor(entry.anchor, draft.anchor)))) {
+        throw new Error('A note was saved for this element. Open Page Notes to edit it.')
+      }
+      if (existing && draft.picked && (existing.xpath !== draft.ref.xpath || !sameNoteAnchor(existing.anchor, draft.previousAnchor))) {
+        throw new Error('This note target changed. Reopen Page Notes and try again.')
+      }
+      if (!existing && remaining.length >= 30) throw new Error('This page already has at least 30 notes. Remove one before adding another.')
       const total = Object.values(stored).reduce((sum, page) => sum + noteEntries(page).length, 0)
-      if (total >= 300 && remaining.length === current.length) {
+      if (total >= 300 && !existing) {
         throw new Error('The extension has 300 saved notes. Remove an existing note before adding another.')
       }
-      const entry = { xpath: draft.xpath, note }
-      if (typeof draft.x === 'number' && typeof draft.y === 'number') {
-        entry.x = draft.x
-        entry.y = draft.y
+      const entry = {
+        ...existing, id: existing?.id ?? crypto.randomUUID(),
+        xpath: draft.picked ? draft.xpath : existing?.xpath ?? draft.xpath,
+        note: action === 'reattach' ? existing.note : note,
+        ...(!existing && draft.sourceUrl ? { sourceUrl: draft.sourceUrl } : {}),
+      }
+      if (draft.picked) {
+        if (draft.anchor) entry.anchor = draft.anchor
+        else if (action === 'reattach') delete entry.anchor
+        if (Number.isFinite(draft.x) && Number.isFinite(draft.y)) {
+          entry.x = draft.x
+          entry.y = draft.y
+        } else {
+          delete entry.x
+          delete entry.y
+        }
       }
       remaining.unshift(entry)
     }
-    if (action === 'remove' && remaining.length === current.length) return false
+    if (action === 'remove' && !existing) return false
     if (remaining.length === 0) delete stored[draft.pageKey]
     else if (draft.address !== undefined) stored[draft.pageKey] = { ...draft.address, notes: remaining }
     else if (Array.isArray(page)) stored[draft.pageKey] = remaining
@@ -4538,12 +5044,16 @@ async function resumeElementNotePicker(tabId, draft) {
   const key = noteDraftKey(tabId)
   try {
     const tab = await chrome.tabs.get(tabId)
-    const address = await elementNoteAddress(tab.url)
+    const address = await pageNoteAddress(tab.url)
     if (address?.pageKey !== draft.pageKey) return false
     const viewKey = noteViewKey(tabId)
     const pending = await chrome.storage.session.get([key, viewKey])
     if (pending[key]?.token !== draft.token || pending[viewKey]?.token !== draft.pickerToken) return false
-    const picker = { mode: 'pick', token: draft.pickerToken, address, frameId: draft.frameId ?? 0, expiresAt: Date.now() + ELEMENT_NOTE_DRAFT_MS }
+    const picker = {
+      mode: 'pick', token: draft.pickerToken, address, frameId: draft.frameId ?? 0,
+      frameStack: draft.frameStack ?? [], parentFrameId: draft.parentFrameId ?? null,
+      expiresAt: Date.now() + ELEMENT_NOTE_DRAFT_MS,
+    }
     await chrome.storage.session.set({ [key]: picker, [viewKey]: picker })
     const frameId = typeof draft.frameId === 'number' ? draft.frameId : 0
     let frameUrl = tab.url
@@ -4558,7 +5068,8 @@ async function resumeElementNotePicker(tabId, draft) {
       target,
       func: startElementNoteView,
       args: [{ mode: 'pick', token: picker.token, notes: [], lifetimeMs: ELEMENT_NOTE_DRAFT_MS,
-        corner: draft.corner, expectedUrl: frameUrl }],
+        corner: draft.corner, expectedUrl: frameUrl, frameStack: picker.frameStack, parentFrameId: picker.parentFrameId,
+        contextMatching: await noteContextMatchingEnabled() }],
     })
     return result?.result === true
   } catch {
@@ -4570,13 +5081,14 @@ async function resumeElementNotePicker(tabId, draft) {
 async function refreshOpenNoteLists(pageKey) {
   const state = await chrome.storage.session.get(null)
   const stored = await readNoteStore()
+  const contextMatching = await noteContextMatchingEnabled()
   const site = stored[pageKey]?.site
   await Promise.allSettled(Object.entries(state).map(async ([key, view]) => {
     if (!key.startsWith(noteViewKey('')) || view?.mode !== 'list' || view.expiresAt <= Date.now()) return
     if (site !== undefined && view.address.site !== site) return
     const tabId = Number(key.slice(noteViewKey('').length))
     await chrome.tabs.sendMessage(tabId, {
-      type: 'DSH_NOTE_LIST_UPDATED', token: view.token,
+      type: 'DSH_NOTE_LIST_UPDATED', token: view.token, contextMatching,
       notes: collectElementNotes(stored, view.address),
     }, { frameId: 0 })
   }))
@@ -4627,6 +5139,8 @@ async function startPickerInFrame(tabId, view) {
     useContextTarget: view.useContextTarget ?? false,
     frameStack: view.frameStack ?? [],
     parentFrameId: view.parentFrameId ?? null,
+    contextMatching: await noteContextMatchingEnabled(),
+    reattaching: view.reattach !== undefined,
   }])
   if (started !== true) throw new Error('Could not open element notes on this frame')
 }
@@ -4638,16 +5152,17 @@ async function startPickerInFrame(tabId, view) {
  * right-click on a specific frame starts the picker in that frame with the
  * stack precomputed.
  */
-async function openElementNoteView(tab, mode, useContextTarget = false, frameId = 0, frameStack = [], parentFrameId = null) {
+async function openElementNoteView(tab, mode, useContextTarget = false, frameId = 0, frameStack = [], parentFrameId = null, reattach) {
   const tabId = requireTabId(tab?.id)
-  const address = await elementNoteAddress(tab.url)
+  const address = await pageNoteAddress(tab.url)
   if (address === undefined) throw new Error('Open an HTTP or HTTPS page to use element notes')
+  if (reattach !== undefined && address.pageKey !== reattach.pageKey) throw new Error('Open the original page to reattach this note')
   const token = crypto.randomUUID()
-  const stored = await readNoteStoreForAddress(address)
+  const stored = await readNoteStoreForAddress(address, tab)
   const notes = mode === 'list' ? collectElementNotes(stored, address) : []
   const view = {
     mode, token, address, notes, useContextTarget,
-    frameId, frameStack, parentFrameId,
+    frameId, frameStack, parentFrameId, ...(reattach === undefined ? {} : { reattach }),
     expiresAt: Date.now() + ELEMENT_NOTE_DRAFT_MS,
   }
   const state = { [noteViewKey(tabId)]: view }
@@ -4987,9 +5502,9 @@ async function handleElementNoteMessage(message, sender) {
     if (message.action === 'list') return { ok: true, notes: collectMasterElementNotes(await readNoteStore()) }
     if (message.action !== 'save' && message.action !== 'remove') throw new Error('Unknown note action')
     if (typeof message.pageKey !== 'string' || !/^[a-f0-9]{64}$/u.test(message.pageKey)) throw new Error('Invalid note page')
-    const xpath = requireNoteXPath(message.xpath)
+    const ref = requireNoteReference(message)
     const note = message.action === 'save' ? requireNoteText(message.note) : undefined
-    const stored = await updateElementNote({ pageKey: message.pageKey, xpath, savedOnly: true }, message.action, note)
+    const stored = await updateElementNote({ pageKey: message.pageKey, ref, savedOnly: true }, message.action, note)
     void refreshOpenNoteLists(message.pageKey).catch(() => {})
     return { ok: true, notes: collectMasterElementNotes(stored) }
   }
@@ -5002,7 +5517,8 @@ async function handleElementNoteMessage(message, sender) {
 
   const editingSaved = message.type === 'DSH_NOTE_OPEN_SAVED'
   const deletingSaved = message.type === 'DSH_NOTE_DELETE_SAVED'
-  const fromList = editingSaved || deletingSaved
+  const reattachingSaved = message.type === 'DSH_NOTE_REATTACH'
+  const fromList = editingSaved || deletingSaved || reattachingSaved
   const fromPage = fromList || message.type === 'DSH_NOTE_SELECTED'
     || message.type === 'DSH_NOTE_ENTER_FRAME' || message.type === 'DSH_NOTE_LEAVE_FRAME'
   if (fromPage ? sender.tab === undefined : !fromEditor) {
@@ -5026,37 +5542,82 @@ async function handleElementNoteMessage(message, sender) {
     if (message.type === 'DSH_NOTE_ENTER_FRAME' || message.type === 'DSH_NOTE_LEAVE_FRAME') {
       return handleFrameDrill(tabId, key, draft, sender, message)
     }
-    const leafXPath = requireNoteXPath(message.xpath)
-    const xpath = [...(draft.frameStack ?? []), leafXPath].join(' >> ')
-    if (draft.xpath !== undefined) throw new Error('An editor is already open for this selection')
-    const address = await elementNoteAddress(sender.tab.url)
+    if (!fromList && draft.mode !== 'pick') throw new Error('Open Note Mode from the extension popup')
+    const address = await pageNoteAddress(sender.tab.url)
     if (address?.pageKey !== draft.address.pageKey) {
       throw new Error('The page changed. Open the notes again from the extension popup.')
     }
     const pageKey = fromList ? message.pageKey : address.pageKey
+    if (typeof pageKey !== 'string' || !/^[a-f0-9]{64}$/u.test(pageKey)) throw new Error('Invalid note page')
+    const page = (await readNoteStore())[pageKey]
+    const entries = noteEntries(page)
+    const xpath = fromList ? requireNoteXPath(message.xpath)
+      : requireNoteXPath([...(draft.frameStack ?? []), requireNoteXPath(message.xpath)].join(' >> '))
+    const contextMatching = !fromList && await noteContextMatchingEnabled()
+    const anchor = contextMatching ? await readSelectedNoteAnchor(message.anchor, sender) : undefined
+    let entry
     if (fromList) {
-      if (typeof pageKey !== 'string' || !/^[a-f0-9]{64}$/u.test(pageKey)) throw new Error('Invalid note page')
-      const page = (await readNoteStore())[pageKey]
-      if ((pageKey !== address.pageKey && page?.site !== address.site)
-        || !noteEntries(page).some(entry => entry.xpath === xpath)) {
+      entry = findNoteEntry(entries, requireNoteReference(message))
+      if (!entry || (pageKey !== address.pageKey && page?.site !== address.site)) {
         throw new Error('This note is no longer on the list. Reopen Page Notes.')
       }
       if (deletingSaved) {
-        const stored = await updateElementNote({ pageKey, xpath }, 'remove')
+        const stored = await updateElementNote({ pageKey, ref: noteReference(entry) }, 'remove')
         return { ok: true, notes: collectElementNotes(stored, address) }
       }
-    }
-    const editorToken = crypto.randomUUID()
-    const editorDraft = { token: editorToken, pageKey, xpath, x: message.x, y: message.y, expiresAt: Date.now() + ELEMENT_NOTE_DRAFT_MS }
-    if (editingSaved) {
-      editorDraft.viewToken = draft.token
-      editorDraft.viewAddress = address
-      editorDraft.savedOnly = true
+      if (reattachingSaved) {
+        if (pageKey !== address.pageKey) throw new Error('Open the original page to reattach this note')
+        return openElementNoteView(await chrome.tabs.get(tabId), 'pick', false, 0, [], null, {
+          pageKey, ref: noteReference(entry), previousAnchor: entry.anchor,
+        })
+      }
+    } else if (draft.reattach !== undefined) {
+      const latest = (await chrome.storage.session.get(key))[key]
+      const tab = await chrome.tabs.get(tabId)
+      const frame = typeof sender.documentId === 'string'
+        ? await chrome.webNavigation.getFrame({ tabId, frameId: sender.frameId }).catch(() => undefined) : undefined
+      if (latest?.token !== draft.token || tab.url !== sender.tab.url
+        || (typeof sender.documentId === 'string' && frame?.documentId !== sender.documentId)) {
+        throw new Error('The page or note picker changed. Reopen Page Notes.')
+      }
+      await updateElementNote({
+        ...draft.reattach, address, xpath, anchor, picked: true, x: message.x, y: message.y,
+      }, 'reattach')
+      const current = await chrome.storage.session.get([key, noteViewKey(tabId)])
+      if (current[key]?.token === draft.token && current[noteViewKey(tabId)]?.token === draft.token) {
+        await chrome.storage.session.remove(key)
+        const active = await chrome.tabs.get(tabId).catch(() => undefined)
+        if (active?.url === tab.url) await openElementNoteView(active, 'list').catch(() => {})
+      }
+      void refreshOpenNoteLists(pageKey).catch(() => {})
+      return { ok: true }
     } else {
+      const matches = entries.filter(saved => saved.xpath === xpath
+        && (!contextMatching || saved.anchor === undefined || sameNoteAnchor(saved.anchor, anchor)))
+      if (matches.length > 1) throw new Error('Multiple notes use this path. Edit the intended note in Page Notes.')
+      entry = matches[0]
+    }
+
+    const editorToken = crypto.randomUUID()
+    const editorDraft = {
+      token: editorToken, pageKey, xpath, x: message.x, y: message.y, expiresAt: Date.now() + ELEMENT_NOTE_DRAFT_MS,
+      ...(entry ? { ref: noteReference(entry), savedOnly: true } : {}),
+    }
+    if (!editingSaved) {
       editorDraft.address = address
+      if (!entry) {
+        const pickedAddress = await elementNoteAddress(sender.tab.url)
+        if (pickedAddress.originalUrl !== address.originalUrl) editorDraft.sourceUrl = pickedAddress.originalUrl
+      }
+      editorDraft.picked = true
+      editorDraft.anchor = anchor
+      editorDraft.previousAnchor = entry?.anchor
+      editorDraft.contextMatching = contextMatching
       editorDraft.pickerToken = draft.token
       editorDraft.documentId = sender.documentId
       editorDraft.frameId = sender.frameId
+      editorDraft.frameStack = draft.frameStack ?? []
+      editorDraft.parentFrameId = draft.parentFrameId ?? null
       editorDraft.corner = typeof message.corner === 'string' && /^(top|bottom)-(left|right)$/u.test(message.corner)
         ? message.corner : 'top-right'
     }
@@ -5080,7 +5641,7 @@ async function handleElementNoteMessage(message, sender) {
   if (draft.xpath === undefined) throw new Error('No element has been selected')
   if (message.action === 'read') {
     const stored = await readNoteStore()
-    const entry = noteEntries(stored[draft.pageKey]).find(entry => entry.xpath === draft.xpath)
+    const entry = draft.ref === undefined ? undefined : findNoteEntry(noteEntries(stored[draft.pageKey]), draft.ref)
     const x = typeof entry?.x === 'number' ? entry.x : typeof draft.x === 'number' ? draft.x : undefined
     const y = typeof entry?.y === 'number' ? entry.y : typeof draft.y === 'number' ? draft.y : undefined
     return {
@@ -5093,13 +5654,9 @@ async function handleElementNoteMessage(message, sender) {
   if (!['save', 'remove', 'cancel'].includes(message.action)) throw new Error('Unknown note action')
   const note = message.action === 'save' ? requireNoteText(message.note) : undefined
   if (message.action !== 'cancel') {
-    const stored = await updateElementNote(draft, message.action, note)
-    if (draft.viewToken !== undefined) {
-      await chrome.tabs.sendMessage(tabId, {
-        type: 'DSH_NOTE_LIST_UPDATED', token: draft.viewToken,
-        notes: collectElementNotes(stored, draft.viewAddress),
-      }, { frameId: 0 }).catch(() => {})
-    }
+    if (draft.anchor && !await noteContextMatchingEnabled()) delete draft.anchor
+    await updateElementNote(draft, message.action, note)
+    void refreshOpenNoteLists(draft.pageKey).catch(() => {})
   }
 
   const canResume = draft.pickerToken !== undefined && typeof draft.documentId === 'string'
@@ -5112,10 +5669,149 @@ async function handleElementNoteMessage(message, sender) {
 }
 
 /** Runs in Chrome's isolated world. Notes are edited in the extension window. */
-function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-right', expectedUrl, useContextTarget = false, frameStack = [], parentFrameId = null }) {
+function startElementNoteView({
+  mode, token, notes, lifetimeMs, corner = 'top-right', expectedUrl, useContextTarget = false,
+  frameStack = [], parentFrameId = null, contextMatching = false, reattaching = false,
+}) {
   if (document.contentType !== 'text/html') throw new Error('Element notes require an HTML document')
-  // Subframe pickers must not bail on the tab URL; only the top frame matches it.
   if (expectedUrl !== undefined && window === window.top && location.href !== expectedUrl) return false
+
+  const anchorFields = ['tag', 'role', 'label', 'heading', 'elementId', 'name', 'kind']
+
+  function shortText(value, max = 120) {
+    const text = String(value ?? '').replace(/\s+/gu, ' ').trim()
+    return text.length <= max ? text : ''
+  }
+
+  function ariaLabel(element) {
+    if (!element) return ''
+    const root = element.getRootNode()
+    const ids = element.getAttribute('aria-labelledby')?.trim().split(/\s+/u) ?? []
+    const label = ids.map(id => root.getElementById?.(id)?.textContent ?? '').join(' ')
+    return shortText(label) || shortText(element.getAttribute('aria-label'))
+  }
+
+  function nearbyHeading(element, cache) {
+    const selector = 'fieldset, section, article, form, main, [role="region"], [role="group"]'
+    const body = element.ownerDocument.body
+    let scope = element.parentElement?.closest(selector) ?? body
+    while (scope) {
+      if (!cache.has(scope)) {
+        cache.set(scope, { label: ariaLabel(scope), headings: [...scope.querySelectorAll('legend, h1, h2, h3, h4, h5, h6, [role="heading"]')] })
+      }
+      const { label, headings } = cache.get(scope)
+      if (label) return label
+      let preceding
+      for (const heading of headings) {
+        if (heading === element || (heading.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING)) preceding = heading
+        else break
+      }
+      const text = shortText((preceding ?? (headings.length === 1 ? headings[0] : undefined))?.textContent)
+      if (text) return text
+      scope = scope === body ? null : scope.parentElement?.closest(selector) ?? body
+    }
+    return ''
+  }
+
+  function describeNoteTarget(element, headings = new Map()) {
+    const tag = element.localName
+    let kind = tag === 'input' || tag === 'button' ? shortText(element.type, 64) : ''
+    if (tag === 'a' && element.hasAttribute('href')) {
+      try {
+        const url = new URL(element.getAttribute('href'), element.ownerDocument.baseURI)
+        kind = ['http:', 'https:'].includes(url.protocol) ? shortText(url.origin + url.pathname, 300) : url.protocol
+      } catch {}
+    }
+    const role = shortText(element.getAttribute('role')?.trim().split(/\s+/u)[0], 64)
+      || (tag === 'a' && kind ? 'link' : tag === 'textarea' ? 'textbox' : tag === 'select' ? 'combobox' : tag)
+    const formText = ['input', 'textarea', 'select'].includes(tag) || element.isContentEditable
+    const buttonText = tag === 'input' && ['button', 'submit', 'reset'].includes(kind)
+      ? element.getAttribute('value') : ''
+    const label = ariaLabel(element)
+      || shortText(Array.from(element.labels ?? [], label => label.textContent).join(' '))
+      || shortText(element.getAttribute('alt'))
+      || shortText(formText ? buttonText : element.innerText ?? element.textContent)
+      || shortText(element.getAttribute('title')) || shortText(element.getAttribute('placeholder'))
+    return {
+      tag, role, label, heading: nearbyHeading(element, headings), elementId: shortText(element.getAttribute('id')),
+      name: shortText(element.getAttribute('name')), kind,
+    }
+  }
+
+  function elementAtXPath(doc, xpath) {
+    const result = doc.evaluate(xpath, doc, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue
+    return result?.nodeType === 1 && result.id !== 'dsh-note-picker-host' ? result : null
+  }
+
+  function notePath(xpath) {
+    const segments = xpath.split(' >> ')
+    const leaf = segments.pop()
+    let doc = document
+    try {
+      for (const segment of segments) {
+        const frame = elementAtXPath(doc, segment)
+        // Resolve within the original frame path. An inaccessible frame cannot
+        // supply a target, even if the same leaf XPath exists in the top page.
+        if (!frame || !['iframe', 'frame'].includes(frame.localName) || !frame.contentDocument) return null
+        doc = frame.contentDocument
+      }
+      return { doc, frames: segments, saved: elementAtXPath(doc, leaf) }
+    } catch {
+      return null
+    }
+  }
+
+  function noteTarget(entry, cache, enabled = contextMatching) {
+    const path = notePath(entry.xpath)
+    if (!path) return { status: 'unavailable', element: null }
+    const { doc, frames, saved } = path
+    const anchor = entry.anchor
+    if (!enabled || !anchor) return { status: 'saved_path', element: saved, doc }
+    try {
+      if (frames.length > 0 && (!anchor.frame || anchor.frame !== doc.location.origin + doc.location.pathname)) {
+        return { status: 'unavailable', element: null, doc }
+      }
+      // A bounded search needs to see every candidate before claiming a match.
+      const candidates = anchor.elementId
+        ? doc.querySelectorAll('#' + CSS.escape(anchor.elementId)) : doc.getElementsByTagName(anchor.tag)
+      if (candidates.length > 5_000) return { status: 'unavailable', element: null, doc }
+      let match
+      for (const candidate of candidates) {
+        if (candidate.localName !== anchor.tag || candidate.id === 'dsh-note-picker-host') continue
+        let description = cache.elements.get(candidate)
+        if (!description) {
+          description = describeNoteTarget(candidate, cache.headings)
+          cache.elements.set(candidate, description)
+        }
+        if (anchorFields.some(key => description[key] !== anchor[key])) continue
+        if (!candidate.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue
+        if (match) return { status: 'ambiguous', element: null, doc }
+        match = candidate
+      }
+      if (!match) return { status: 'missing', element: null, doc }
+      if (match === saved) return { status: 'matched', element: match, doc }
+      return { status: 'suggested', element: match, doc, xpath: [...frames, absoluteXPath(match)].join(' >> ') }
+    } catch {
+      return { status: 'unavailable', element: null, doc }
+    }
+  }
+
+  function noteTargetCache() {
+    return { elements: new Map(), headings: new Map() }
+  }
+
+  if (mode === 'resolve') {
+    const cache = noteTargetCache()
+    return notes.map(note => {
+      if (!note.onCurrentPage || !note.anchor) return null
+      const target = noteTarget(note, cache, true)
+      if (target.status === 'suggested') return { status: 'suggested', xpath: target.xpath }
+      if (target.status !== 'matched') return { status: target.status }
+      const rect = target.element.getBoundingClientRect()
+      return { status: 'matched', x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+    })
+  }
+
   globalThis.__dshStopNotePicker?.()
   const controller = new AbortController()
   const listen = { signal: controller.signal }
@@ -5182,7 +5878,7 @@ function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-ri
     placeToolbar(position.value)
     position.blur()
   }, listen)
-  const close = makeButton(mode === 'pick' ? 'Done' : 'Close')
+  const close = makeButton(reattaching ? 'Cancel' : mode === 'pick' ? 'Done' : 'Close')
   header.append(status, position, close)
   toolbar.append(header)
 
@@ -5211,9 +5907,28 @@ function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-ri
     return outline
   }
 
+  function noteViewportRect(element) {
+    if (!element?.isConnected) return null
+    let { top, left, width, height } = element.getBoundingClientRect()
+    let doc = element.ownerDocument
+    while (doc !== document) {
+      const frame = doc.defaultView?.frameElement
+      if (!frame || !frame.isConnected) return null
+      const outer = frame.getBoundingClientRect()
+      const scaleX = frame.offsetWidth > 0 ? outer.width / frame.offsetWidth : 1
+      const scaleY = frame.offsetHeight > 0 ? outer.height / frame.offsetHeight : 1
+      left = outer.left + (frame.clientLeft + left) * scaleX
+      top = outer.top + (frame.clientTop + top) * scaleY
+      width *= scaleX
+      height *= scaleY
+      doc = frame.ownerDocument
+    }
+    return { top, left, width, height }
+  }
+
   function drawOutline(outline, element, active = false) {
-    const rect = element?.getBoundingClientRect()
-    const visible = rect !== undefined && rect.width > 0 && rect.height > 0
+    const rect = noteViewportRect(element)
+    const visible = rect !== null && rect.width > 0 && rect.height > 0
     outline.style.display = visible ? 'block' : 'none'
     if (visible) {
       Object.assign(outline.style, {
@@ -5224,8 +5939,8 @@ function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-ri
     return visible
   }
 
-  async function openEditor(type, xpath, pageKey, x, y) {
-    const result = await chrome.runtime.sendMessage({ type, token, xpath, corner, pageKey, x, y })
+  async function openEditor(type, details) {
+    const result = await chrome.runtime.sendMessage({ type, token, corner, ...details })
     if (result?.ok !== true) throw new Error(result?.error ?? 'Could not open the note editor')
   }
 
@@ -5243,7 +5958,7 @@ function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-ri
     let contextSelection = selected !== null
     const previousChildren = []
     let opening = false
-    const useSelection = selected === null ? null : makeButton('Add note')
+    const useSelection = selected === null ? null : makeButton(reattaching ? 'Reattach here' : 'Add note')
     if (useSelection !== null) {
       header.insertBefore(useSelection, close)
       useSelection.addEventListener('click', event => {
@@ -5290,7 +6005,7 @@ function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-ri
       if (back !== null) hint = 'Use "Back" (or Left) to go up a frame. ' + hint
       status.textContent = chainNote + (contextSelection && selected !== null
         ? 'Selected ' + target + '. ' + hint
-        : 'Click to select ' + target + '. ' + hint)
+        : (reattaching ? 'Click to reattach to ' : 'Click to select ') + target + '. ' + hint)
       if (useSelection !== null) useSelection.disabled = selected === null || opening
       enterFrame.disabled = selected === null || !isFrame || opening
     }
@@ -5318,7 +6033,7 @@ function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-ri
       if (opening || selected === null || !selected.isConnected) return
       opening = true
       if (useSelection !== null) useSelection.disabled = true
-      status.textContent = 'Opening note editor...'
+      status.textContent = reattaching ? 'Reattaching note...' : 'Opening note editor...'
       try {
         // Capture the viewport point at which the user is placing the note, so
         // DSH can point the LLM at where to click (e.g. inside iframes such as
@@ -5326,7 +6041,8 @@ function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-ri
         const rect = selected.getBoundingClientRect()
         const x = rect.left + rect.width / 2
         const y = rect.top + rect.height / 2
-        await openEditor('DSH_NOTE_SELECTED', absoluteXPath(selected), undefined, x, y)
+        const anchor = contextMatching ? describeNoteTarget(selected) : undefined
+        await openEditor('DSH_NOTE_SELECTED', { xpath: absoluteXPath(selected), x, y, anchor })
         stop()
       } catch (error) {
         status.textContent = error instanceof Error ? error.message : String(error)
@@ -5453,31 +6169,20 @@ function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-ri
     toolbar.append(list)
     shadow.append(outlines, toolbar)
     let rows = []
-    let activeXPath
+    let activeNote
     let animationFrame
+    let lookupTimer
     let needsLookup = false
     let opening = false
 
-    function lookup(xpath) {
-      try {
-        // Chained frame paths (`/frame >> /element`) resolve segment by segment,
-        // descending into same-origin iframe documents; cross-origin frames are
-        // not reachable from page JS and report as not found here.
-        const segments = xpath.split(' >> ')
-        let doc = document
-        let element = null
-        for (const segment of segments) {
-          const result = doc.evaluate(segment, doc, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null)
-          element = result.singleNodeValue
-          if (!(element instanceof Element) || element === host) return null
-          const frameDoc = element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement
-            ? element.contentDocument
-            : null
-          doc = frameDoc ?? document
-        }
-        return element
-      } catch {
-        return null
+    function scheduleLookup() {
+      if (!contextMatching) {
+        scheduleDraw(true)
+      } else if (lookupTimer === undefined) {
+        lookupTimer = setTimeout(() => {
+          lookupTimer = undefined
+          scheduleDraw(true)
+        }, 120)
       }
     }
 
@@ -5487,13 +6192,30 @@ function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-ri
         stop()
         return
       }
+      const cache = resolve ? noteTargetCache() : undefined
+      const documents = resolve ? new Set([document]) : undefined
       for (const row of rows) {
         if (!row.onCurrentPage) continue
-        if (resolve) row.element = lookup(row.xpath)
-        const visible = drawOutline(row.outline, row.element, row.xpath === activeXPath)
+        if (resolve) {
+          const target = noteTarget(row, cache)
+          row.element = target.element
+          row.targetStatus = target.status
+          if (target.doc) documents.add(target.doc)
+        }
+        const visible = drawOutline(row.outline, row.element, row.key === activeNote || row.targetStatus === 'suggested')
         row.locate.disabled = !visible
-        row.unavailable.hidden = visible
-        row.unavailable.textContent = row.element === null ? 'Element not found' : 'Element is hidden'
+        const message = row.targetStatus === 'ambiguous' ? 'Multiple matches. Reattach this note.'
+          : row.targetStatus === 'missing' ? 'Context changed. Reattach this note.'
+          : row.targetStatus === 'unavailable' ? 'Target unavailable. Reattach this note.'
+          : row.targetStatus === 'suggested' ? 'Suggested match. Reattach to confirm.'
+          : !visible ? (row.element === null ? 'Element not found' : 'Element is hidden')
+          : contextMatching && row.targetStatus === 'saved_path' ? 'Saved XPath. Reattach to capture context.' : ''
+        row.unavailable.textContent = message
+        row.unavailable.hidden = message === ''
+      }
+      if (documents) {
+        observer.disconnect()
+        for (const doc of documents) observer.observe(doc, observeOptions)
       }
     }
 
@@ -5509,7 +6231,7 @@ function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-ri
 
     function render(entries) {
       status.textContent = entries.length === 0 ? 'No notes for this site.' : 'Notes on this site'
-      rows = entries.map(({ xpath, note, pageKey, pageUrl, canOpen, onCurrentPage }, index) => {
+      rows = entries.map(({ id, xpath, note, pageKey, pageUrl, canOpen, onCurrentPage, anchor }, index) => {
         const number = String(index + 1)
         const row = document.createElement('div')
         Object.assign(row.style, { borderTop: '1px solid #53627a', padding: '8px 0' })
@@ -5535,6 +6257,8 @@ function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-ri
         Object.assign(actions.style, { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px' })
         const locate = makeButton('Locate')
         locate.setAttribute('aria-label', 'Locate note ' + number)
+        const reattach = makeButton('Reattach')
+        reattach.setAttribute('aria-label', 'Reattach note ' + number)
         const edit = makeButton('Edit')
         edit.setAttribute('aria-label', 'Edit note ' + number)
         const remove = makeButton('Delete')
@@ -5543,7 +6267,7 @@ function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-ri
         const unavailable = document.createElement('span')
         unavailable.hidden = true
         locate.disabled = true
-        if (onCurrentPage) actions.append(locate)
+        if (onCurrentPage) actions.append(locate, reattach)
         actions.append(edit, remove, unavailable)
         row.append(source, description, actions)
 
@@ -5555,20 +6279,33 @@ function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-ri
           padding: '1px 5px', borderRadius: '0 0 4px 0', font: '600 12px/1.5 system-ui, sans-serif',
         })
         outline.append(badge)
-        const view = { xpath, onCurrentPage, row, outline, locate, unavailable, element: null }
+        const view = { key: id ?? xpath, xpath, anchor, onCurrentPage, row, outline, locate, unavailable, element: null }
         locate.addEventListener('click', event => {
           if (!event.isTrusted) return
-          view.element = lookup(xpath)
-          view.element?.scrollIntoView({ block: 'center', inline: 'nearest' })
-          activeXPath = xpath
+          const target = noteTarget(view, noteTargetCache())
+          target.element?.scrollIntoView({ block: 'center', inline: 'nearest' })
+          activeNote = view.key
           scheduleDraw(true)
         })
+        reattach.addEventListener('click', async event => {
+          if (!event.isTrusted || opening) return
+          opening = true
+          reattach.disabled = true
+          try {
+            await openEditor('DSH_NOTE_REATTACH', { xpath, pageKey, id })
+          } catch (error) {
+            status.textContent = error instanceof Error ? error.message : String(error)
+          } finally {
+            opening = false
+            reattach.disabled = false
+          }
+        }, listen)
         edit.addEventListener('click', async event => {
           if (!event.isTrusted || opening) return
           opening = true
           edit.disabled = true
           try {
-            await openEditor('DSH_NOTE_OPEN_SAVED', xpath, pageKey)
+            await openEditor('DSH_NOTE_OPEN_SAVED', { xpath, pageKey, id })
           } catch (error) {
             status.textContent = error instanceof Error ? error.message : String(error)
           } finally {
@@ -5588,7 +6325,7 @@ function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-ri
           opening = true
           remove.disabled = true
           try {
-            const result = await chrome.runtime.sendMessage({ type: 'DSH_NOTE_DELETE_SAVED', token, xpath, pageKey })
+            const result = await chrome.runtime.sendMessage({ type: 'DSH_NOTE_DELETE_SAVED', token, xpath, pageKey, id })
             if (result?.ok !== true) throw new Error(result?.error ?? 'Could not delete the note')
             if (!controller.signal.aborted) render(result.notes)
           } catch (error) {
@@ -5606,15 +6343,22 @@ function startElementNoteView({ mode, token, notes, lifetimeMs, corner = 'top-ri
     }
 
     function onNotesUpdated(message, sender) {
-      if (sender.id === chrome.runtime.id && message?.type === 'DSH_NOTE_LIST_UPDATED'
-        && message.token === token && Array.isArray(message.notes)) render(message.notes)
+      if (sender.id !== chrome.runtime.id || message?.type !== 'DSH_NOTE_LIST_UPDATED'
+        || message.token !== token || !Array.isArray(message.notes)) return
+      contextMatching = message.contextMatching === true
+      render(message.notes)
     }
-    const observer = new MutationObserver(() => scheduleDraw(true))
-    observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true })
+    const observeOptions = { childList: true, subtree: true, attributes: true, characterData: true }
+    const observer = new MutationObserver(scheduleLookup)
+    observer.observe(document, observeOptions)
     chrome.runtime.onMessage.addListener(onNotesUpdated)
     window.addEventListener('scroll', () => scheduleDraw(), { ...listen, capture: true })
     window.addEventListener('resize', () => scheduleDraw(), listen)
+    window.addEventListener('load', event => {
+      if (['iframe', 'frame'].includes(event.target?.localName)) scheduleLookup()
+    }, { ...listen, capture: true })
     cleanup = () => {
+      clearTimeout(lookupTimer)
       observer.disconnect()
       chrome.runtime.onMessage.removeListener(onNotesUpdated)
       if (animationFrame !== undefined) cancelAnimationFrame(animationFrame)
@@ -7106,6 +7850,251 @@ function formatConsoleArgument(argument) {
   return String(argument?.description ?? argument?.type ?? 'unknown').slice(0, 1_000)
 }
 
+/** Reads one bounded, rectangular table and its explicitly selected pagination control. */
+function readPaginationPage(tableSelector, nextSelector, origin, limits, activation) {
+  if (location.origin !== origin) return { state: 'origin_changed' }
+  if (document.readyState === 'loading') return { state: 'table_loading' }
+  let tables
+  let controls
+  try {
+    tables = document.querySelectorAll(tableSelector)
+    controls = document.querySelectorAll(nextSelector)
+  } catch {
+    return { state: 'invalid_selector' }
+  }
+  if (tables.length === 0) return { state: 'table_missing' }
+  if (tables.length > 1) return { state: 'table_ambiguous' }
+  const table = tables[0]
+  if (!(table instanceof HTMLTableElement)) return { state: 'unsupported_table' }
+  const visible = element => element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+  if (!visible(table) || table.closest('[aria-busy="true"]')) return { state: 'table_loading' }
+
+  const body = []
+  const headingRows = []
+  for (const row of table.rows) {
+    if (row.parentElement?.tagName === 'TFOOT' || !visible(row)) continue
+    if (row.parentElement?.tagName === 'THEAD') headingRows.push(row)
+    else body.push(row)
+    if (headingRows.length > 1) return { state: 'unsupported_table' }
+    // In a table without a thead the first body row can be the heading.
+    if (body.length > limits.maxRows + 1) return { state: 'row_limit' }
+  }
+  const firstCells = body[0]?.cells
+  const header = headingRows[0] ?? (firstCells?.length && [...firstCells].every(cell => cell.tagName === 'TH')
+    ? body.shift() : undefined)
+  if (body.length > limits.maxRows) return { state: 'row_limit' }
+  let width
+  let size = 0
+  const matrix = []
+  for (const row of header ? [header, ...body] : body) {
+    const cells = [...row.cells].filter(visible)
+    if (cells.length > limits.maxColumns || cells.some(cell => cell.colSpan !== 1 || cell.rowSpan !== 1)) {
+      return { state: 'unsupported_table' }
+    }
+    width ??= cells.length
+    if (cells.length === 0 || cells.length !== width) return { state: 'unsupported_table' }
+    const values = cells.map(cell => (cell.innerText ?? cell.textContent ?? '').trim())
+    size += JSON.stringify(values).length + 1
+    if (size > limits.maxPageChars) return { state: 'output_limit' }
+    matrix.push(values)
+  }
+
+  const control = controls[0]
+  let next = 'ready'
+  if (controls.length > 1) next = 'next_ambiguous'
+  else if (control === undefined) next = 'next_missing'
+  else if (control.matches(':disabled') || control.disabled === true
+    || control.closest('[aria-disabled="true" i]')) next = 'next_disabled'
+  else if (!visible(control) || control.closest('[inert], [aria-hidden="true"]')) next = 'next_unavailable'
+  else {
+    const link = control.closest('a[href]')
+    if (link !== null) {
+      const target = (link.getAttribute('target') ?? document.querySelector('base[target]')?.target ?? '').toLowerCase()
+      let destination
+      try { destination = new URL(link.getAttribute('href'), document.baseURI) } catch {}
+      if (link.hasAttribute('download') || !['', '_self', '_parent', '_top'].includes(target)
+        || destination?.origin !== origin || !['http:', 'https:'].includes(destination?.protocol)) {
+        next = 'next_outside_scope'
+      }
+    }
+  }
+  const headers = header ? matrix.shift() : []
+  const pushButton = (control instanceof HTMLButtonElement || control instanceof HTMLInputElement)
+    && control.type === 'button'
+  const page = {
+    state: 'ready', url: location.href, width: width ?? 0, headers, rows: matrix, next,
+    matchesNext: control === this, activation: pushButton ? 'button' : 'pointer',
+  }
+  if (activation === undefined) return page
+
+  // Recheck and activate a native button in the same document task.
+  const currentKey = JSON.stringify([page.url, page.headers, page.rows, page.next, page.activation])
+  if (!pushButton || next !== 'ready' || !page.matchesNext || currentKey !== activation.pageKey) return false
+  const hit = document.elementFromPoint(activation.x, activation.y)
+  if (!control.contains(hit)) return false
+  HTMLElement.prototype.click.call(control)
+  return true
+}
+
+function paginationPageKey(page) {
+  return JSON.stringify([page.url, page.headers, page.rows, page.next, page.activation])
+}
+
+async function waitForPaginationPage(read, previous, signal) {
+  const deadline = Date.now() + PAGINATION_PAGE_WAIT_MS
+  const waitSignal = signal ?? new AbortController().signal
+  const previousRows = previous === undefined ? undefined : JSON.stringify(previous.rows)
+  const previousHeaders = previous === undefined ? undefined : JSON.stringify(previous.headers)
+  let latest
+  let candidate
+  while (true) {
+    waitSignal.throwIfAborted()
+    try { latest = await read() } catch { latest = { state: 'table_unavailable' } }
+    waitSignal.throwIfAborted()
+    if (['origin_changed', 'invalid_selector', 'row_limit', 'output_limit'].includes(latest.state)) return latest
+    if (latest.state === 'ready' && latest.rows.length > 0
+      && (JSON.stringify(latest.rows) !== previousRows || JSON.stringify(latest.headers) !== previousHeaders)) {
+      const key = paginationPageKey(latest)
+      if (candidate === key) return latest
+      candidate = key
+    } else {
+      candidate = undefined
+    }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    await delay(Math.min(remaining, DEFAULT_ELEMENT_WAIT_POLL_INTERVAL_MS), waitSignal)
+  }
+  if (latest.state !== 'ready') return latest
+  if (latest.rows.length === 0) return previous === undefined ? latest : { state: 'no_row_change' }
+  if (JSON.stringify(latest.rows) === previousRows) {
+    return { state: latest.url === previous.url ? 'no_row_change' : 'repeated_page' }
+  }
+  return { state: 'table_unstable' }
+}
+
+function paginationCsv(headers, rows) {
+  const csvCell = value => {
+    // Keep simple signed amounts numeric and protect formula-like text on import.
+    const formulaLike = /^[=+@-]/u.test(value.normalize('NFKC')) && !/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/u.test(value)
+    const cell = formulaLike ? "'" + value : value
+    return /[",\r\n]/u.test(cell) ? '"' + cell.replaceAll('"', '""') + '"' : cell
+  }
+  return (headers.length > 0 ? [headers, ...rows] : rows)
+    .map(row => row.map(csvCell).join(',')).join('\r\n')
+}
+
+async function extractPaginatedTable({ tabId, tableSelector, nextSelector, maxPages = 5, columns, format = 'json' }, signal, policy) {
+  requireTabId(tabId)
+  requireCssSelector(tableSelector, 'The table selector')
+  requireCssSelector(nextSelector, 'The Next selector')
+  if (!Number.isSafeInteger(maxPages) || maxPages < 1 || maxPages > 20) throw new Error('maxPages must be between 1 and 20')
+  if (!['json', 'csv'].includes(format)) throw new Error('format must be json or csv')
+  if (columns !== undefined && (!Array.isArray(columns) || columns.length < 1 || columns.length > PAGINATION_LIMITS.maxColumns
+    || columns.some(name => typeof name !== 'string' || name.trim() === '' || name.length > 1_000))) {
+    throw new Error('columns must contain 1 to 30 non-empty heading strings')
+  }
+  const requestedColumns = columns?.map(name => name.trim())
+  if (requestedColumns && new Set(requestedColumns).size !== requestedColumns.length) throw new Error('Column headings must be unique')
+
+  const tab = await chrome.tabs.get(tabId)
+  requireTabDomainAccess(policy, tab)
+  const origin = new URL(httpUrl(tab.url)).origin
+  const args = [tableSelector, nextSelector, origin, PAGINATION_LIMITS]
+  const declaration = readPaginationPage.toString()
+  const expression = '(' + declaration + ')(' + args.map(value => JSON.stringify(value)).join(',') + ')'
+
+  return withDebugger(tabId, async target => {
+    const read = async () => {
+      const response = await debuggerCommand(target, 'Runtime.evaluate', { expression, returnByValue: true })
+      const value = response.result?.value
+      if (response.exceptionDetails !== undefined || !isRecord(value)) throw new Error('The table could not be read')
+      return value
+    }
+
+    const seen = new Set()
+    let rows = []
+    let headers = []
+    let structure
+    let indices
+    const data = (heading, entries) => format === 'csv' ? { csv: paginationCsv(heading, entries) } : { rows: entries }
+    const finish = stopReason => ({
+      tabId, format, pagesRead: seen.size, rowCount: rows.length, headers,
+      stopReason, reachedEnd: stopReason === 'next_disabled', ...data(headers, rows),
+    })
+
+    let page = await waitForPaginationPage(read, undefined, signal)
+    while (page.state === 'ready') {
+      if (page.rows.length === 0) return finish('no_rows')
+      const shape = JSON.stringify([page.width, page.headers])
+      if (structure === undefined) {
+        structure = shape
+        indices = requestedColumns?.map(name => {
+          const first = page.headers.indexOf(name)
+          if (first === -1 || first !== page.headers.lastIndexOf(name)) {
+            throw new Error('Requested column heading is missing or ambiguous: ' + name)
+          }
+          return first
+        })
+      } else if (shape !== structure) return finish('table_structure_changed')
+
+      const rowKey = JSON.stringify(page.rows)
+      if (seen.has(rowKey)) return finish('repeated_page')
+      if (rows.length + page.rows.length > PAGINATION_LIMITS.maxRows) return finish('row_limit')
+      const nextHeaders = requestedColumns ?? page.headers
+      const nextRows = rows.concat(indices ? page.rows.map(row => indices.map(index => row[index])) : page.rows)
+      if (JSON.stringify({ headers: nextHeaders, ...data(nextHeaders, nextRows) }).length > PAGINATION_LIMITS.maxResultChars) {
+        return finish('output_limit')
+      }
+      headers = nextHeaders
+      rows = nextRows
+      seen.add(rowKey)
+
+      if (page.next !== 'ready') return finish(page.next)
+      if (seen.size >= maxPages) return finish('page_limit')
+
+      const pageKey = paginationPageKey(page)
+      const useButton = page.activation === 'button'
+      let attempted = false
+      const tabReady = async () => {
+        const currentTab = await chrome.tabs.get(tabId)
+        requireTabDomainAccess(await getDomainFilter(), currentTab)
+        signal?.throwIfAborted()
+        return !currentTab.pendingUrl
+      }
+      try {
+        const live = await read()
+        signal?.throwIfAborted()
+        if (live.state === 'origin_changed') return finish('origin_changed')
+        if (live.state !== 'ready' || paginationPageKey(live) !== pageKey) return finish('next_changed')
+        const nodeId = await querySelectorNode(target, nextSelector)
+        const { x, y } = await resolveNodeClickPoint(target, nodeId)
+        if (useButton) {
+          if (!await tabReady()) return finish('next_changed')
+          attempted = true
+          const activated = await callNodeFunction(target, nodeId, declaration, [...args, { pageKey, x, y }])
+          if (activated !== true) return finish('next_changed')
+        } else {
+          await dispatchClickAt(target, tabId, x, y, async () => {
+            if (!await tabReady()) return false
+            const fresh = await callNodeFunction(target, nodeId, declaration, args)
+            if (fresh?.state !== 'ready' || fresh.matchesNext !== true || paginationPageKey(fresh) !== pageKey) return false
+            if (await callNodeFunction(target, nodeId, CLICK_HIT_TEST_FUNCTION, [x, y]) !== true) return false
+            attempted = true
+            return true
+          })
+        }
+      } catch {
+        signal?.throwIfAborted()
+        return finish(attempted ? 'next_click_unverified' : 'next_unavailable')
+      }
+      if (!attempted) return finish('next_changed')
+      page = await waitForPaginationPage(read, page, signal)
+      if (!useButton && page.state === 'no_row_change') return finish('next_click_unverified')
+    }
+    return finish(page.state)
+  })
+}
+
 function extractPage(params) {
   const tabId = requireTabId(params.tabId)
   const kind = params.kind
@@ -7493,7 +8482,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true
   }
   if (['DSH_NOTE_MODE', 'DSH_NOTE_LIST', 'DSH_NOTE_ALL', 'DSH_NOTE_SELECTED',
-    'DSH_NOTE_OPEN_SAVED', 'DSH_NOTE_DELETE_SAVED', 'DSH_NOTE_EDITOR',
+    'DSH_NOTE_OPEN_SAVED', 'DSH_NOTE_DELETE_SAVED', 'DSH_NOTE_REATTACH', 'DSH_NOTE_EDITOR',
     'DSH_NOTE_ENTER_FRAME', 'DSH_NOTE_LEAVE_FRAME'].includes(message?.type)) {
     void handleElementNoteMessage(message, sender).then(sendResponse, error => sendResponse({
       ok: false,
@@ -7548,13 +8537,28 @@ chrome.runtime.onMessage.addListener(message => {
   return false
 })
 
+chrome.webRequest.onBeforeRedirect.addListener(details => {
+  void rememberNoteRedirect(details)?.catch(() => {})
+}, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] })
+
 chrome.tabs.onRemoved.addListener(tabId => {
   void chrome.storage.session.remove([noteDraftKey(tabId), noteViewKey(tabId)]).catch(() => {})
+  void clearNoteRedirectOnNavigation(tabId).catch(() => {})
   overlayTabs.delete(tabId)
   activeDebuggerTargets.delete(tabId)
+  browserDialogs.delete(tabId)
 })
+chrome.debugger.onEvent.addListener(onBrowserDialogEvent)
 chrome.debugger.onDetach.addListener(source => {
-  if (Number.isInteger(source.tabId)) activeDebuggerTargets.delete(source.tabId)
+  if (Number.isInteger(source.tabId)) {
+    activeDebuggerTargets.delete(source.tabId)
+    browserDialogs.delete(source.tabId)
+  }
+})
+chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, documentLifecycle, url }) => {
+  if (frameId !== 0 || (documentLifecycle && documentLifecycle !== 'active')) return
+  browserDialogs.delete(tabId)
+  void clearNoteRedirectOnNavigation(tabId, url).catch(() => {})
 })
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading' || changeInfo.url !== undefined) overlayTabs.delete(tabId)
