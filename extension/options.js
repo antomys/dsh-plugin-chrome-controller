@@ -4,6 +4,7 @@ import './overlay.js'
 const SETTINGS_KEY = 'dshBrowserBehaviorSettings'
 const CONNECTION_SETTINGS_KEY = 'dshBrowserConnectionSettings'
 const CLIPBOARD_SETTINGS_KEY = 'dshBrowserClipboardSettings'
+const UNSAFE_DOWNLOADS_SETTINGS_KEY = 'dshBrowserUnsafeDownloadsSettings'
 const PAIRING_SETTINGS_PATH = '/api/dsh-browser-extension/pairing'
 const PAIRING_CODE_PATTERN = /^[A-Za-z0-9_-]{24}$/u
 
@@ -178,6 +179,10 @@ const clipboardForm = document.querySelector('#clipboard-form')
 const clipboardAcknowledgeInput = document.querySelector('#clipboard-acknowledge')
 const clipboardEnabledInput = document.querySelector('#clipboard-enabled')
 const clipboardStatusNode = document.querySelector('#clipboard-status')
+const downloadsForm = document.querySelector('#downloads-form')
+const unsafeDownloadsAcknowledgeInput = document.querySelector('#unsafe-downloads-acknowledge')
+const unsafeDownloadsEnabledInput = document.querySelector('#unsafe-downloads-enabled')
+const downloadsStatusNode = document.querySelector('#downloads-status')
 const notesForm = document.querySelector('#notes-form')
 const noteContextMatching = document.querySelector('#note-context-matching')
 const noteSettingsStatus = document.querySelector('#note-settings-status')
@@ -771,6 +776,17 @@ async function initialize() {
     updateClipboardGate()
   }
   try {
+    const downloads = await chrome.storage.local.get(UNSAFE_DOWNLOADS_SETTINGS_KEY)
+    const saved = downloads?.[UNSAFE_DOWNLOADS_SETTINGS_KEY]
+    unsafeDownloadsAcknowledgeInput.checked = saved?.acknowledged === true
+    unsafeDownloadsEnabledInput.checked = saved?.enabled === true && saved?.acknowledged === true
+    updateUnsafeDownloadsGate()
+  } catch {
+    unsafeDownloadsAcknowledgeInput.checked = false
+    unsafeDownloadsEnabledInput.checked = false
+    updateUnsafeDownloadsGate()
+  }
+  try {
     const notes = await chrome.storage.local.get(NOTE_CONTEXT_MATCHING_KEY)
     noteContextMatching.checked = notes[NOTE_CONTEXT_MATCHING_KEY] === true
   } catch {
@@ -820,6 +836,33 @@ clipboardForm.addEventListener('submit', async event => {
   } catch (error) {
     clipboardStatusNode.textContent = error instanceof Error ? error.message : String(error)
     clipboardStatusNode.dataset.error = 'true'
+  }
+})
+
+/** The unsafe-downloads toggle stays disabled until the risk acknowledgement is checked. */
+function updateUnsafeDownloadsGate() {
+  unsafeDownloadsEnabledInput.disabled = !unsafeDownloadsAcknowledgeInput.checked
+  if (!unsafeDownloadsAcknowledgeInput.checked) unsafeDownloadsEnabledInput.checked = false
+}
+
+unsafeDownloadsAcknowledgeInput.addEventListener('change', updateUnsafeDownloadsGate)
+
+downloadsForm.addEventListener('submit', async event => {
+  event.preventDefault()
+  const acknowledged = unsafeDownloadsAcknowledgeInput.checked
+  const enabled = acknowledged && unsafeDownloadsEnabledInput.checked
+  try {
+    await chrome.storage.local.set({
+      [UNSAFE_DOWNLOADS_SETTINGS_KEY]: { acknowledged, enabled },
+    })
+    downloadsStatusNode.textContent = enabled
+      ? 'Unsafe downloads enabled. When this host has no usable sandbox backend, dsh_browser_save_file can save without sandbox confinement.'
+      : 'Unsafe downloads saved as disabled. dsh_browser_save_file will keep refusing to write when no sandbox backend is usable.'
+    downloadsStatusNode.dataset.error = 'false'
+    updateUnsafeDownloadsGate()
+  } catch (error) {
+    downloadsStatusNode.textContent = error instanceof Error ? error.message : String(error)
+    downloadsStatusNode.dataset.error = 'true'
   }
 })
 

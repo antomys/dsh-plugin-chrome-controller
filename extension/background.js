@@ -16,6 +16,7 @@ const ELEMENT_NOTE_MENU_ID = 'dsh-element-note-mode'
 const BEHAVIOR_SETTINGS_KEY = 'dshBrowserBehaviorSettings'
 const CONNECTION_SETTINGS_KEY = 'dshBrowserConnectionSettings'
 const CLIPBOARD_SETTINGS_KEY = 'dshBrowserClipboardSettings'
+const UNSAFE_DOWNLOADS_SETTINGS_KEY = 'dshBrowserUnsafeDownloadsSettings'
 const MAX_CLIPBOARD_TEXT_CHARS = 1_000_000
 const PAIRING_CODE_PATTERN = /^[A-Za-z0-9_-]{24}$/u
 const RECONNECT_ALARM = 'dsh-browser-reconnect'
@@ -1686,6 +1687,26 @@ async function clipboardAccessAllowed() {
   return isRecord(stored) && stored.enabled === true && stored.acknowledged === true
 }
 
+/**
+ * Unsafe downloads are opt-in too: the user must both acknowledge that a save
+ * may write without sandbox confinement and enable the toggle in extension
+ * Settings. Both flags are required, so a stray "enabled" write cannot turn it
+ * on by itself.
+ */
+async function unsafeDownloadsAllowed() {
+  const stored = (await chrome.storage.local.get(UNSAFE_DOWNLOADS_SETTINGS_KEY))[UNSAFE_DOWNLOADS_SETTINGS_KEY]
+  return isRecord(stored) && stored.enabled === true && stored.acknowledged === true
+}
+
+/**
+ * Report the user's unsafe-downloads opt-in with a save-file fetch result, so
+ * the plugin knows whether it may fall back to an unconfined write when no
+ * sandbox backend is usable on this host.
+ */
+async function withUnsafeDownloads(result) {
+  return isRecord(result) ? { ...result, unsafeDownloads: await unsafeDownloadsAllowed() } : result
+}
+
 /** Create the offscreen clipboard bridge once; recreate after worker recycling. */
 async function ensureClipboardOffscreen() {
   if (typeof chrome.offscreen === 'undefined') {
@@ -2183,9 +2204,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       })
     }
     case 'page.fetchFile':
-      return fetchFileWithTabSession(params)
+      return withUnsafeDownloads(await fetchFileWithTabSession(params))
     case 'page.fetchFileRetry':
-      return fetchFileApprovedRetry(params)
+      return withUnsafeDownloads(await fetchFileApprovedRetry(params))
     case 'downloads.start':
       return startDownload(params)
     case 'downloads.status':

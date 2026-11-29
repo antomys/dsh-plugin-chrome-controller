@@ -11,14 +11,31 @@ const EXTENSION_ORIGIN = 'chrome-extension://' + 'b'.repeat(32)
 const PAIRING_KEY = 'dsh-plugin-chrome-controller/pairing-code'
 
 /** A plugin context complete enough to apply the whole plugin. */
-function fakePluginContext({ mode = 'workspace-write', root, withServices = true, approvals = [] }) {
+function fakePluginContext({ mode = 'workspace-write', root, withServices = true, approvals = [], noSandboxBackend = false }) {
   const routes = new Map()
   const tools = new Map()
   const records = new Map()
   const services = withServices ? {
     sandboxPolicy: { resolve: () => ({ mode, workspaceRoot: root }) },
     workingDirectory: { ensure: async () => root },
-    sandbox: { async confine(argv) { return { argv: [...argv], enforcement: 'full', denialSignatures: [], runnerFailureRules: [] } } },
+    sandbox: noSandboxBackend
+      ? {
+          calls: 0,
+          async confine() {
+            this.calls++
+            throw Object.assign(new Error('sandbox mode "workspace-write" is requested but no sandbox backend is usable on this host; refusing to run the command unconfined. Install bubblewrap or run a Landlock-enforcing kernel (Linux).'), {
+              name: 'SandboxUnavailableError',
+              code: 'SANDBOX_UNAVAILABLE',
+            })
+          },
+        }
+      : {
+          policies: [],
+          async confine(argv, policy) {
+            this.policies.push(policy)
+            return { argv: [...argv], enforcement: 'full', denialSignatures: [], runnerFailureRules: [] }
+          },
+        },
     approval: {
       asked: [],
       async request(request) {
@@ -115,9 +132,64 @@ describe('dsh_browser_save_file', () => {
     assert.equal(result.saved, true)
     assert.equal(result.relativePath, '.tmp/downloads/Invoice-1.pdf')
     assert.equal(result.finalOrigin, 'https://shop.test')
+    assert.equal(result.confined, true)
     assert.equal(result.base64, undefined)
     assert.deepEqual(await readFile(join(root, '.tmp', 'downloads', 'Invoice-1.pdf')), pdf)
     assert.deepEqual(context.services.approval.asked, [])
+  })
+
+  it('refuses the save when no sandbox backend is usable and the extension reports no opt-in', async () => {
+    context = fakePluginContext({ root, noSandboxBackend: true })
+    await apply(context)
+    const pdf = Buffer.from('%PDF-1.7 invoice')
+    const answer = await pairAndAnswer(context, () => ({
+      tabId: 7, frameId: 0, via: 'page', finalUrl: 'https://shop.test/inv?id=1', status: 200,
+      contentType: 'application/pdf', bytes: pdf.length, base64: pdf.toString('base64'),
+    }))
+    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://shop.test/inv?id=1' }, exec())
+    await answer()
+    await assert.rejects(pending, /no sandbox backend is usable/u)
+    await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
+  })
+
+  it('writes unconfined and reports it when no backend is usable and the extension reports the opt-in', async () => {
+    context = fakePluginContext({ root, noSandboxBackend: true })
+    await apply(context)
+    const pdf = Buffer.from('%PDF-1.4 unconfined')
+    const answer = await pairAndAnswer(context, () => ({
+      tabId: 7, frameId: 0, via: 'page', finalUrl: 'https://shop.test/a.pdf', status: 200,
+      contentType: 'application/pdf', bytes: pdf.length, base64: pdf.toString('base64'),
+      unsafeDownloads: true,
+    }))
+    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://shop.test/a.pdf' }, exec())
+    await answer()
+    const result = await pending
+    assert.equal(result.saved, true)
+    assert.equal(result.confined, false)
+    assert.equal(result.relativePath, '.tmp/downloads/a.pdf')
+    assert.deepEqual(await readFile(join(root, '.tmp', 'downloads', 'a.pdf')), pdf)
+    // The plugin tried the confined write once per writer step before falling back.
+    assert.equal(context.services.sandbox.calls, 2)
+  })
+
+  it('keeps the confined write when a backend is usable even if the extension reports the opt-in', async () => {
+    context = fakePluginContext({ root })
+    await apply(context)
+    const pdf = Buffer.from('%PDF-1.4 confined')
+    const answer = await pairAndAnswer(context, () => ({
+      tabId: 7, frameId: 0, via: 'page', finalUrl: 'https://shop.test/a.pdf', status: 200,
+      contentType: 'application/pdf', bytes: pdf.length, base64: pdf.toString('base64'),
+      unsafeDownloads: true,
+    }))
+    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://shop.test/a.pdf' }, exec())
+    await answer()
+    const result = await pending
+    assert.equal(result.confined, true)
+    assert.deepEqual(context.services.sandbox.policies, [
+      { mode: 'workspace-write', workspaceRoot: root },
+      { mode: 'workspace-write', workspaceRoot: join(root, '.tmp', 'downloads') },
+    ])
+    assert.deepEqual(await readFile(join(root, '.tmp', 'downloads', 'a.pdf')), pdf)
   })
 
   it('saves a blob: URL read by the page, without leaking the blob URL', async () => {

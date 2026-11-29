@@ -21,6 +21,7 @@
           <button id="tab-connection" type="button" role="tab" aria-selected="true" aria-controls="connection">Connection</button>
           <button id="tab-domain-filter" type="button" role="tab" aria-selected="false" aria-controls="domain-filter" tabindex="-1">Site access</button>
           <button id="tab-clipboard" type="button" role="tab" aria-selected="false" aria-controls="clipboard" tabindex="-1">Clipboard</button>
+          <button id="tab-downloads" type="button" role="tab" aria-selected="false" aria-controls="downloads" tabindex="-1">Downloads</button>
           <button id="tab-notes" type="button" role="tab" aria-selected="false" aria-controls="notes" tabindex="-1">Note Mode</button>
           <button id="tab-interaction" type="button" role="tab" aria-selected="false" aria-controls="interaction" tabindex="-1">Interaction timing</button>
         </div>
@@ -91,6 +92,21 @@
               <div class="actions">
                 <button type="submit" class="primary">Save clipboard setting</button>
                 <p id="clipboard-status" class="status" role="status" aria-live="polite"></p>
+              </div>
+            </form>
+          </section>
+
+          <section class="panel" id="downloads" role="tabpanel" aria-labelledby="tab-downloads" tabindex="0" hidden>
+            <h2>Unsafe downloads</h2>
+            <p class="notice warning">When enabled, dsh_browser_save_file can write a downloaded file without DSH sandbox confinement on a host where no sandbox backend is usable. Without the sandbox, a symlink or directory swapped during the save could redirect the write. The setting is off by default.</p>
+            <form id="downloads-form" novalidate>
+              <div class="checks">
+                <label class="check"><input id="unsafe-downloads-acknowledge" type="checkbox"> I understand the risks and want to allow saves without sandbox confinement</label>
+                <label class="check"><input id="unsafe-downloads-enabled" type="checkbox" disabled> Allow dsh_browser_save_file to write without sandbox confinement when no sandbox backend is usable</label>
+              </div>
+              <div class="actions">
+                <button type="submit" class="primary">Save download setting</button>
+                <p id="downloads-status" class="status" role="status" aria-live="polite"></p>
               </div>
             </form>
           </section>

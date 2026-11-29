@@ -66,6 +66,21 @@ function passthroughSandbox() {
   }
 }
 
+/** A sandbox whose provider reports that no backend is usable on this host. */
+function unavailableSandbox() {
+  const sandbox = {
+    calls: 0,
+    async confine() {
+      sandbox.calls++
+      throw Object.assign(new Error('sandbox mode "workspace-write" is requested but no sandbox backend is usable on this host; refusing to run the command unconfined.'), {
+        name: 'SandboxUnavailableError',
+        code: 'SANDBOX_UNAVAILABLE',
+      })
+    },
+  }
+  return sandbox
+}
+
 const hasBwrap = spawnSync('bwrap', ['--ro-bind', '/', '/', '--dev', '/dev', 'true']).status === 0
 
 /** A bwrap sandbox shaped like DSH's: read-only host, the workspace root writable. */
@@ -104,6 +119,7 @@ describe('saveWorkspaceFile', () => {
     assert.equal(saved.path, join(root, '.tmp', 'downloads', 'a.pdf'))
     assert.equal(saved.relativePath, '.tmp/downloads/a.pdf')
     assert.equal(saved.bytes, data.length)
+    assert.equal(saved.confined, true)
     assert.match(saved.sha256, /^[0-9a-f]{64}$/u)
     assert.deepEqual(await readFile(saved.path), data)
     assert.deepEqual(sandbox.policies, [
@@ -156,6 +172,56 @@ describe('saveWorkspaceFile', () => {
       saveWorkspaceFile({ sandbox: unavailable, workspaceRoot: root, cwd: root, fileName: 'a.pdf', data: Buffer.from('x') }),
       /sandbox unavailable/u)
     await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
+  })
+
+  it('refuses the save when no sandbox backend is usable and the user did not opt in', async () => {
+    const sandbox = unavailableSandbox()
+    await assert.rejects(
+      saveWorkspaceFile({ sandbox, workspaceRoot: root, cwd: root, fileName: 'a.pdf', data: Buffer.from('x') }),
+      /no sandbox backend is usable/u)
+    // The confined attempt was made; nothing ran unconfined.
+    assert.equal(sandbox.calls, 1)
+    await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
+  })
+
+  it('writes unconfined only when no backend is usable and the user opted in', async () => {
+    const sandbox = unavailableSandbox()
+    const data = Buffer.from('%PDF-1.7 unconfined')
+    const saved = await saveWorkspaceFile({ sandbox, workspaceRoot: root, cwd: root, sessionId: 's1', fileName: 'a.pdf', data, allowUnconfined: true })
+    assert.equal(saved.confined, false)
+    assert.equal(saved.path, join(root, '.tmp', 'downloads', 'a.pdf'))
+    assert.equal(saved.relativePath, '.tmp/downloads/a.pdf')
+    assert.equal(saved.bytes, data.length)
+    assert.deepEqual(await readFile(saved.path), data)
+    // Both writers tried the confined path first, once for the directory and once for the file.
+    assert.equal(sandbox.calls, 2)
+  })
+
+  it('keeps the confined write when a backend is usable, even with the opt-in', async () => {
+    const sandbox = passthroughSandbox()
+    const saved = await saveWorkspaceFile({ sandbox, workspaceRoot: root, cwd: root, sessionId: 's1', fileName: 'a.pdf', data: Buffer.from('x'), allowUnconfined: true })
+    assert.equal(saved.confined, true)
+    assert.deepEqual(sandbox.policies, [
+      { mode: 'workspace-write', workspaceRoot: root, sessionId: 's1' },
+      { mode: 'workspace-write', workspaceRoot: join(root, '.tmp', 'downloads'), sessionId: 's1' },
+    ])
+  })
+
+  it('does not fall back to an unconfined write for any other sandbox failure', async () => {
+    const sandbox = { async confine() { throw Object.assign(new Error('sandbox preparation failed'), { code: 'SANDBOX_PREPARATION_FAILED' }) } }
+    await assert.rejects(
+      saveWorkspaceFile({ sandbox, workspaceRoot: root, cwd: root, fileName: 'a.pdf', data: Buffer.from('x'), allowUnconfined: true }),
+      /sandbox preparation failed/u)
+    await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
+  })
+
+  it('keeps the download-directory symlink refusal on the unconfined path', async () => {
+    await mkdir(join(root, '.tmp'))
+    await symlink(outside, join(root, '.tmp', 'downloads'))
+    await assert.rejects(
+      saveWorkspaceFile({ sandbox: unavailableSandbox(), workspaceRoot: root, cwd: root, fileName: 'a.pdf', data: Buffer.from('x'), allowUnconfined: true }),
+      /must not be a symlink/u)
+    assert.deepEqual(await readdir(outside), [])
   })
 
   it('rejects unsafe file names', async () => {
