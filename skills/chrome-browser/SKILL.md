@@ -397,7 +397,7 @@ This only works in the top-level page: `dsh_browser_evaluate` with a `frameId` c
 Use `dsh_browser_console` or `dsh_browser_network` only when the task calls for troubleshooting the selected tab. Give `tabId`, and optionally `durationMs` from 0 to 10,000. It defaults to 3,000 ms. To capture a known reproduction, include 1 to 10 supported sequence `steps` and optionally `interActionDelayMs` from 0 to 1,000. The capture starts before the steps and stays active for the requested duration afterwards. Check `sequenceResult` if steps were included. DevTools or another debugger can conflict with the extension on that tab.
 
 - **Console** collects console API calls, browser log events, and uncaught page exceptions exposed to the attached debugger. Inspect `entryCount`, `truncated`, and relevant `entries`. The result is capped at 200 entries. Messages and arguments can contain private page data.
-- **Network** collects metadata for the attached tab target, up to 200 requests. Use `requestCount`, `truncated`, HTTP statuses, and failure details. Some frames or workers can use separate targets, so a capture may miss traffic. The default capture masks common sensitive headers and the values of sensitive query parameters in captured URLs. Redaction is partial. Ordinary headers such as `Referer` and `Location` can still contain private URL values. Check captures for private data before sharing them.
+- **Network** collects metadata for the attached tab target, up to 200 requests. To find which request returns a file, filter first: `urlIncludes` (up to 10 case-insensitive substrings of the request, redirect, or response URL), `resourceTypes` (CDP types such as `Fetch`, `XHR`, `Document`), and `omitHeaders: true` to drop headers; `includeSensitiveData` is never needed for that. Every result reports `resultChars`; when it is large, narrow with those filters instead of widening. `data:` URLs are always elided to their media type and length. Use `requestCount` (requests returned), `totalRequestCount` (captured before filtering), `truncated`, HTTP statuses, and failure details. Some frames or workers can use separate targets, so a capture may miss traffic. The default capture masks common sensitive headers and the values of sensitive query parameters in captured URLs. Redaction is partial. Ordinary headers such as `Referer` and `Location` can still contain private URL values. Check captures for private data before sharing them.
 - For an authorized diagnostic that needs private request data, `includeSensitiveData: true` can include cookie information and available request bodies. It is off by default. `maxRequestBodyChars` is 1 to 20,000 (default 5,000), and at most 10 request bodies are collected. Keep this setting off when metadata is enough.
 - `includeResponseBodies: true` is a separate option. Up to 10 eligible textual responses of at most 256 KiB each can be considered. `maxBodyChars` is 1 to 20,000 (default 5,000) per returned body. Response content can contain private data. Check limits, missing entries, and truncation before using a capture as evidence.
 
@@ -411,6 +411,12 @@ Example for `dsh_browser_network` to capture metadata during a known action.
 
 ```json
 {"tabId":42,"durationMs":1500,"steps":[{"action":"click","selector":"#refresh-results"}]}
+```
+
+Example for `dsh_browser_network` to find which request returns a file, without credentials or headers.
+
+```json
+{"tabId":42,"urlIncludes":["invoice",".pdf"],"resourceTypes":["Fetch","XHR"],"omitHeaders":true,"steps":[{"action":"click","selector":"button.download"}]}
 ```
 
 ## Recover and report
