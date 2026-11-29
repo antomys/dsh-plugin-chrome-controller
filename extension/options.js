@@ -756,7 +756,7 @@ async function initialize() {
     domainFilterMode.value = ['whitelist', 'blacklist'].includes(stored?.mode) ? stored.mode : 'off'
     domainFilterEntries.value = Array.isArray(stored?.domains) ? stored.domains.join('\n') : ''
   } catch (error) {
-    domainFilterStatus.textContent = 'Could not load the domain filter: ' + error.message
+    domainFilterStatus.textContent = 'Could not load site access rules: ' + error.message
     domainFilterStatus.dataset.error = 'true'
   }
   try {
@@ -783,12 +783,12 @@ domainFilterForm.addEventListener('submit', async event => {
   event.preventDefault()
   try {
     const mode = domainFilterMode.value
-    const domains = parseDomainFilterEntries(domainFilterEntries.value)
-    await chrome.storage.local.set({ [DOMAIN_FILTER_KEY]: { mode, domains } })
-    domainFilterEntries.value = domains.join('\n')
-    domainFilterStatus.textContent = mode === 'off' ? 'Domain filter is off.'
-      : mode === 'whitelist' && domains.length === 0 ? 'Whitelist saved. DSH cannot access any tabs until you add a domain.'
-        : 'Domain filter saved.'
+    const rules = parseDomainFilterEntries(domainFilterEntries.value)
+    await chrome.storage.local.set({ [DOMAIN_FILTER_KEY]: { mode, domains: rules } })
+    domainFilterEntries.value = rules.join('\n')
+    domainFilterStatus.textContent = mode === 'off' ? 'Site access filter is off.'
+      : mode === 'whitelist' && rules.length === 0 ? 'Whitelist saved. Add a rule to give DSH access to tabs.'
+        : 'Site access rules saved.'
     domainFilterStatus.dataset.error = 'false'
   } catch (error) {
     domainFilterStatus.textContent = error instanceof Error ? error.message : String(error)

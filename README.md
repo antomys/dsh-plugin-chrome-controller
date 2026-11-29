@@ -56,7 +56,7 @@ The included skill has examples for choosing the right tab and frame, watching c
 ## Extension settings
 
 - In **Connection**, turn on **Connect automatically** to pair at Chrome startup or extension reload and retry after interruptions. To replace a pairing code, rotate it in DSH Web, then save the new one in the extension.
-- In **Site access**, set a **Whitelist** or **Blacklist** to control which domains DSH can open or operate on. The filter is off by default. It checks top-level tab addresses and tool-requested destinations. Entries include subdomains, and permitted pages can still use embedded frames.
+- In **Site access**, set a **Whitelist** or **Blacklist** for main tab URLs. The filter is off by default. `http://127.0.0.1:3080/` matches just that URL. `http://127.0.0.1:3080/*` covers all paths, queries, and fragments on that origin. A bare domain like `example.com` covers the domain and its subdomains on any port.
 - In **Note Mode**, turn on **Match saved notes by page context** to suggest matches after a layout change. Use **Reattach** in Page Notes to confirm or replace a target. The setting is off by default.
 - System **Clipboard** access is off by default. Acknowledge and enable it to let DSH read or replace the clipboard and paste with Ctrl+V. The paste tool can fall back to fast typing when clipboard access is off or the paste fails.
 - In **Interaction timing**, adjust typing pauses, cursor movement, drag duration, and the spacing between sequence steps. Play previews to see how your settings feel before saving.

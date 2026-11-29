@@ -1,4 +1,4 @@
-import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, domainFilterAllows, normalizeDshOrigin } from './origin.js'
+import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, normalizeDshOrigin } from './origin.js'
 import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } from './poi.js'
 
 const AUTHORIZE_PATH = '/dsh-browser-extension/authorize'
@@ -3294,14 +3294,11 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
 async function getDomainFilter() {
   await ensureTrustedLocalStorage()
   const stored = (await chrome.storage.local.get(DOMAIN_FILTER_KEY))[DOMAIN_FILTER_KEY]
-  if (stored === undefined || stored?.mode === 'off') return { mode: 'off', domains: [] }
-  if (['whitelist', 'blacklist'].includes(stored?.mode) && Array.isArray(stored.domains)
-    && stored.domains.every(domain => typeof domain === 'string' && domain !== '')) return stored
-  throw new Error('The browser domain filter is invalid. Save it again in the extension Settings.')
+  return compileDomainFilter(stored)
 }
 
 function requireDomainAccess(policy, url) {
-  if (!domainFilterAllows(policy, url)) throw domainFilterError(policy)
+  if (!policy.allows(url)) throw domainFilterError(policy)
 }
 
 function domainFilterError(policy) {
@@ -3309,7 +3306,7 @@ function domainFilterError(policy) {
 }
 
 function tabDomainAllows(policy, tab) {
-  return domainFilterAllows(policy, tab.url) && (!tab.pendingUrl || domainFilterAllows(policy, tab.pendingUrl))
+  return policy.allows(tab.url) && (!tab.pendingUrl || policy.allows(tab.pendingUrl))
 }
 
 function requireTabDomainAccess(policy, tab) {
@@ -3319,11 +3316,13 @@ function requireTabDomainAccess(policy, tab) {
 async function withDomainTabAccess(tabId, policy, signal, operation, closesTab = false) {
   const controller = new AbortController()
   const guardedSignal = signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal])
-  const onCommitted = ({ tabId: changedTabId, frameId, url, documentLifecycle }) => {
+  const onNavigation = ({ tabId: changedTabId, frameId, url, documentLifecycle }) => {
     if (changedTabId !== tabId || frameId !== 0 || (documentLifecycle && documentLifecycle !== 'active')) return
-    if (!domainFilterAllows(policy, url)) controller.abort(domainFilterError(policy))
+    if (!policy.allows(url)) controller.abort(domainFilterError(policy))
   }
-  chrome.webNavigation.onCommitted.addListener(onCommitted)
+  const { onCommitted, onHistoryStateUpdated, onReferenceFragmentUpdated } = chrome.webNavigation
+  const navigationEvents = [onCommitted, onHistoryStateUpdated, onReferenceFragmentUpdated]
+  for (const event of navigationEvents) event.addListener(onNavigation)
   try {
     requireTabDomainAccess(policy, await chrome.tabs.get(tabId))
     guardedSignal.throwIfAborted()
@@ -3335,7 +3334,7 @@ async function withDomainTabAccess(tabId, policy, signal, operation, closesTab =
     controller.signal.throwIfAborted()
     throw error
   } finally {
-    chrome.webNavigation.onCommitted.removeListener(onCommitted)
+    for (const event of navigationEvents) event.removeListener(onNavigation)
   }
 }
 
@@ -3961,8 +3960,9 @@ function publicPoiEntry(entry) {
   }
 }
 
-function collectPois(stored, address, scope = 'domain') {
+function collectPois(stored, address, scope = 'domain', policy) {
   const pages = Object.entries(stored).filter(([key, page]) => {
+    if (policy && !policy.allows(page.originalUrl ?? page.pageUrl)) return false
     if (address === undefined) return true
     return key === address.pageKey || (scope === 'domain' && page.site === address.site)
   })
@@ -4061,16 +4061,14 @@ async function readPois(params, policy) {
   const scope = params.scope === undefined ? 'domain' : params.scope
   if (!['domain', 'page', 'all'].includes(scope)) throw new Error('scope must be domain, page, or all')
   let tabId
-  let all
-  if (scope === 'all') {
-    all = collectPois(await readPoiStore()).filter(point => domainFilterAllows(policy, point.pageUrl))
-  } else {
+  let address
+  if (scope !== 'all') {
     tabId = requireTabId(params.tabId)
     const tab = await chrome.tabs.get(tabId)
-    const address = await elementNoteAddress(tab.url)
+    address = await elementNoteAddress(tab.url)
     if (address === undefined) throw new Error('Points of interest are available on HTTP and HTTPS pages')
-    all = collectPois(await readPoiStore(), address, scope)
   }
+  const all = collectPois(await readPoiStore(), address, scope, policy)
   const points = all.slice(offset, offset + limit).map(publicPoiEntry)
   const result = { scope, total: all.length, points }
   if (tabId !== undefined) result.tabId = tabId
@@ -4834,7 +4832,7 @@ function noteEntries(page) {
   return Array.isArray(page) ? page : page?.notes ?? []
 }
 
-function collectElementNotes(stored, address, scope = 'domain') {
+function collectElementNotes(stored, address, scope = 'domain', policy) {
   const pages = Object.entries(stored).filter(([key, page]) => {
     if (address === undefined) return true
     return key === address.pageKey || (scope === 'domain' && page.site === address.site)
@@ -4848,11 +4846,13 @@ function collectElementNotes(stored, address, scope = 'domain') {
   return pages.flatMap(([pageKey, page]) => {
     const onCurrentPage = pageKey === address?.pageKey
     const meta = onCurrentPage ? address : page
-    return noteEntries(page).map(({ id, xpath, note, x, y, anchor }) => ({
-      pageKey, ...(id === undefined ? {} : { id }), xpath, note, x, y,
-      ...(anchor === undefined ? {} : { anchor }),
-      pageUrl: meta.pageUrl ?? null, canOpen: meta.canOpen === true, onCurrentPage,
-    }))
+    return noteEntries(page)
+      .filter(entry => !policy || policy.allows(entry.sourceUrl ?? page.originalUrl ?? page.pageUrl))
+      .map(({ id, xpath, note, x, y, anchor }) => ({
+        pageKey, ...(id === undefined ? {} : { id }), xpath, note, x, y,
+        ...(anchor === undefined ? {} : { anchor }),
+        pageUrl: meta.pageUrl ?? null, canOpen: meta.canOpen === true, onCurrentPage,
+      }))
   })
 }
 
@@ -4881,14 +4881,14 @@ async function readElementNotes(params, policy) {
   let tabUrl
   let all
   if (scope === 'all') {
-    all = collectElementNotes(await readNoteStore()).filter(note => domainFilterAllows(policy, note.pageUrl))
+    all = collectElementNotes(await readNoteStore(), undefined, scope, policy)
   } else {
     tabId = requireTabId(params.tabId)
     const tab = await chrome.tabs.get(tabId)
     tabUrl = tab.url
     const address = await pageNoteAddress(tabUrl)
     if (address === undefined) throw new Error('Element notes are available on HTTP and HTTPS pages')
-    all = collectElementNotes(await readNoteStoreForAddress(address, tab), address, scope)
+    all = collectElementNotes(await readNoteStoreForAddress(address, tab), address, scope, policy)
   }
   const batch = all.slice(offset, offset + limit)
   const checkContext = tabId !== undefined && batch.some(entry => entry.onCurrentPage && entry.anchor)

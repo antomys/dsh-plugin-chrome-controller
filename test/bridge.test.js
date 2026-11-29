@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
-import { DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, domainFilterAllows } from '../extension/origin.js'
+import { DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, parseDomainFilterEntries } from '../extension/origin.js'
 import { BrowserExtensionBridge } from '../lib/bridge.js'
 import { apply } from '../lib/index.js'
 
@@ -333,6 +333,111 @@ async function browserWorkerSource() {
     .replace(/^import .*\r?$/gmu, '')
 }
 
+describe('extension site access rules', () => {
+  it('keeps exact URL text and matches scheme, port, path, query, and fragment', () => {
+    const root = 'http://127.0.0.1:3080/'
+    const search = 'HTTPS://Example.TEST:443/orders?state=Open#Results'
+    const domains = parseDomainFilterEntries('  ' + root + '\r\n\n' + search + '\n' + root)
+    assert.deepEqual(domains, [root, search])
+    const matches = [root, 'https://example.test/orders?state=Open#Results']
+    const misses = [
+      'https://127.0.0.1:3080/', 'http://127.0.0.1:3081/', root + 'settings',
+      root + '?view=all', root + '#home', 'https://example.test/Orders?state=Open#Results',
+      'https://example.test/orders?state=open#Results', 'https://example.test/orders?state=Open#results',
+    ]
+    for (const mode of ['blacklist', 'whitelist']) {
+      const policy = compileDomainFilter({ mode, domains })
+      for (const url of matches) assert.equal(policy.allows(url), mode === 'whitelist', url)
+      for (const url of misses) assert.equal(policy.allows(url), mode === 'blacklist', url)
+    }
+  })
+
+  it('applies wildcards within their URL scope', () => {
+    const local = 'http://127.0.0.1:3080/*'
+    const reports = '*://*.example.test:*/reports/*/summary?format=*#done'
+    const domains = parseDomainFilterEntries(local + '\n' + reports + '\n*.docs.test')
+    assert.deepEqual(domains, [local, reports, '*.docs.test'])
+    const { allows } = compileDomainFilter({ mode: 'whitelist', domains })
+    for (const url of [
+      'http://127.0.0.1:3080/', 'http://127.0.0.1:3080/settings?tab=site#rules',
+      'http://team.example.test/reports/may/summary?format=csv#done',
+      'https://a.b.example.test:9443/reports/may/detail/summary?format=pdf#done',
+      'https://team.docs.test:8443/manual',
+    ]) assert.equal(allows(url), true, url)
+    for (const url of [
+      'http://127.0.0.1:3081/settings', 'https://127.0.0.1:3080/settings',
+      'https://example.test/reports/may/summary?format=csv#done',
+      'https://team.example.test.evil.test/reports/may/summary?format=csv#done',
+      'https://team.example.test/reports/may/summary?format=csv#pending',
+      'https://docs.test/manual',
+    ]) assert.equal(allows(url), false, url)
+  })
+
+  it('preserves saved hostname rules and rejects invalid patterns before use', () => {
+    const { allows } = compileDomainFilter({ mode: 'blacklist', domains: ['example.test', '[::1]'] })
+    for (const url of ['http://example.test:8080/path', 'https://a.example.test/', 'http://[::1]:3080/']) {
+      assert.equal(allows(url), false, url)
+    }
+    assert.equal(allows('https://notexample.test/'), true)
+    assert.equal(allows('chrome://settings/'), false)
+    assert.equal(compileDomainFilter().allows('chrome://settings/'), true)
+    for (const invalid of ['ftp://example.test/', 'http://user@example.test/', 'https:///example.test/',
+      'https://example.*/*', 'https://example.test:65536/*', 'https://example.test/my page']) {
+      assert.throws(() => parseDomainFilterEntries('example.test\n' + invalid), /line 2/u)
+      assert.throws(() => compileDomainFilter({ mode: 'blacklist', domains: ['example.test', invalid] }), /filter is invalid/u)
+    }
+  })
+})
+
+it('enforces saved URL rules on tab access and same-document navigation', { timeout: 2_000 }, async () => {
+  const url = 'http://127.0.0.1:3080/'
+  const denied = url + 'account'
+  const stored = { mode: 'whitelist', domains: [url] }
+  const tab = { id: 42, url }
+  const otherTab = { id: 43, url: denied }
+  const navigation = Object.fromEntries(['onCommitted', 'onHistoryStateUpdated', 'onReferenceFragmentUpdated'].map(name => {
+    const listeners = new Set()
+    return [name, {
+      listeners,
+      addListener(listener) { listeners.add(listener) },
+      removeListener(listener) { listeners.delete(listener) },
+      emit(details) { for (const listener of listeners) listener(details) },
+    }]
+  }))
+  const context = createContext({
+    AbortController, AbortSignal, URL, DOMAIN_FILTER_KEY, compileDomainFilter,
+    chrome: {
+      storage: {
+        onChanged: { addListener() {} },
+        local: { async setAccessLevel() {}, async get() { return { [DOMAIN_FILTER_KEY]: stored } } },
+      },
+      tabs: { async query() { return [tab, otherTab] }, async get(id) { return id === 42 ? tab : otherTab } },
+      webNavigation: navigation,
+    },
+  })
+  const worker = await browserWorkerSource()
+  const [run, guard] = runInContext(worker + '\n;[executeBrowserOperationNow, withDomainTabAccess]', context)
+  assert.deepEqual(Array.from((await run('tabs.list', {})).tabs, entry => entry.tabId), [42])
+  await assert.rejects(run('tabs.open', { url: denied }), /blocked by the browser domain filter/iu)
+  await assert.rejects(run('page.navigate', { tabId: 42, url: denied }), /blocked by the browser domain filter/iu)
+  await assert.rejects(run('page.wait', { tabId: 43, durationMs: 0 }), /blocked by the browser domain filter/iu)
+
+  const policy = compileDomainFilter(stored)
+  for (const [event, destination] of [[navigation.onHistoryStateUpdated, denied], [navigation.onReferenceFragmentUpdated, url + '#account']]) {
+    const started = Promise.withResolvers()
+    const running = guard(tab.id, policy, undefined, signal => new Promise((resolve, reject) => {
+      started.resolve(signal)
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    }))
+    const signal = await started.promise
+    event.emit({ tabId: tab.id, frameId: 1, url: destination })
+    assert.equal(signal.aborted, false)
+    event.emit({ tabId: tab.id, frameId: 0, url: destination })
+    await assert.rejects(running, /blocked by the browser domain filter/iu)
+    assert.ok(Object.values(navigation).every(item => item.listeners.size === 0))
+  }
+})
+
 it('unblocks a suspended Chrome command without running the rest of its sequence', { timeout: 2_000 }, async () => {
   const worker = await browserWorkerSource()
   const calls = []
@@ -342,7 +447,7 @@ it('unblocks a suspended Chrome command without running the rest of its sequence
   const url = 'https://example.com/form?private=1'
   const context = createContext({
     AbortController, AbortSignal, URL, crypto, performance, setTimeout, clearTimeout,
-    DOMAIN_FILTER_KEY, domainFilterAllows,
+    DOMAIN_FILTER_KEY, compileDomainFilter,
     chrome: {
       storage: {
         onChanged: { addListener() {} },
@@ -495,7 +600,7 @@ async function dropdownFixture({ searchable = false, replaceOnHover = false, com
     document, window: { innerWidth: 800, innerHeight: 600 },
     HTMLInputElement: Input, HTMLSelectElement: Select, HTMLTextAreaElement: class {},
     ShadowRoot: class {}, getComputedStyle: () => ({ pointerEvents: 'auto' }),
-    DOMAIN_FILTER_KEY, domainFilterAllows,
+    DOMAIN_FILTER_KEY, compileDomainFilter,
     chrome: {
       storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
       debugger: {
@@ -690,7 +795,7 @@ async function paginationFixture(pages, { links = false, stall = false, replaceN
     window: { innerWidth: 800, innerHeight: 600 },
     HTMLTableElement: Table, HTMLElement: Element, HTMLButtonElement: Button, HTMLInputElement: class {}, ShadowRoot: class {},
     getComputedStyle: () => ({ pointerEvents: 'auto' }),
-    DOMAIN_FILTER_KEY, domainFilterAllows,
+    DOMAIN_FILTER_KEY, compileDomainFilter,
     chrome: {
       storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
       tabs: { async get() { return { url: currentUrl() } } },
@@ -880,8 +985,8 @@ async function noteContextFixture(url = 'https://notes.example/settings') {
     },
   })
   const worker = await browserWorkerSource()
-  const [address, handle, read, update, view, noteAddress, rememberRedirect, clearRedirect] = runInContext(
-    worker + '\n;[elementNoteAddress, handleElementNoteMessage, readElementNotes, updateElementNote, startElementNoteView, pageNoteAddress, rememberNoteRedirect, clearNoteRedirectOnNavigation]', context)
+  const [address, handle, read, update, view, noteAddress, rememberRedirect, clearRedirect, readPoints] = runInContext(
+    worker + '\n;[elementNoteAddress, handleElementNoteMessage, readElementNotes, updateElementNote, startElementNoteView, pageNoteAddress, rememberNoteRedirect, clearNoteRedirectOnNavigation, readPois]', context)
   const page = await address(url)
   const storageKey = 'dshElementNotes'
   const original = { id, xpath: savedPath, note: 'Check billing', anchor, x: 8, y: 12 }
@@ -897,8 +1002,11 @@ async function noteContextFixture(url = 'https://notes.example/settings') {
     sender: { id: 'fixture', tab, frameId: 0, documentId: 'current-document' },
     entries: () => local[storageKey][page.pageKey].notes,
     enable: () => { local[NOTE_CONTEXT_MATCHING_KEY] = true },
-    async notes() {
-      return JSON.parse(JSON.stringify(await read({ tabId: tab.id, scope: 'page' }, { mode: 'off' })))
+    async notes(scope = 'page', policy = compileDomainFilter()) {
+      return JSON.parse(JSON.stringify(await read({ tabId: tab.id, scope }, policy)))
+    },
+    async points(scope, policy) {
+      return JSON.parse(JSON.stringify(await readPoints({ tabId: tab.id, scope }, policy)))
     },
     frameStatus() {
       return view({ mode: 'resolve', notes: [{
@@ -907,6 +1015,26 @@ async function noteContextFixture(url = 'https://notes.example/settings') {
     },
   }
 }
+
+it('checks saved notes and points against the original URL before returning them to DSH', async () => {
+  const fixture = await noteContextFixture()
+  const excluded = fixture.tab.url + '?account=other'
+  const secondPage = await fixture.rawAddress(excluded)
+  fixture.entries().push({ ...fixture.original, id: fixture.secondId, sourceUrl: excluded, note: 'Excluded note' })
+  fixture.local.dshPointsOfInterest = {
+    [fixture.page.pageKey]: { ...fixture.page, points: [{ id: fixture.id, text: 'Visible point' }] },
+    [secondPage.pageKey]: { ...secondPage, points: [{ id: fixture.secondId, text: 'Excluded point' }] },
+  }
+  const policy = compileDomainFilter({ mode: 'whitelist', domains: [fixture.tab.url] })
+  for (const scope of ['page', 'domain', 'all']) {
+    const notes = await fixture.notes(scope, policy)
+    const points = await fixture.points(scope, policy)
+    assert.deepEqual(notes.notes.map(entry => entry.note), ['Check billing'])
+    assert.deepEqual(points.points.map(entry => entry.text), ['Visible point'])
+    assert.equal(notes.total, 1)
+    assert.equal(points.total, 1)
+  }
+})
 
 it('uses the saved XPath by default and suggests a moved note target only after opt-in', async () => {
   const fixture = await noteContextFixture()

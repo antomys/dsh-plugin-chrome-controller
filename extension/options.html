@@ -54,8 +54,8 @@
           </section>
 
           <section class="panel" id="domain-filter" role="tabpanel" aria-labelledby="tab-domain-filter" tabindex="0" hidden>
-            <h2>Browser domain filter</h2>
-            <p class="panel-intro">Set which sites DSH can open and operate on. The filter checks the main tab address. It leaves embedded frames and your own browsing alone.</p>
+            <h2>Site access rules</h2>
+            <p class="panel-intro">Choose which main tab URLs DSH can open and operate on. Your own browsing and embedded frames are unaffected.</p>
             <form id="domain-filter-form">
               <div class="settings-grid">
                 <div class="setting">
@@ -65,16 +65,16 @@
                     <option value="whitelist">Whitelist</option>
                     <option value="blacklist">Blacklist</option>
                   </select>
-                  <p id="domain-filter-help">Off applies no rules. Whitelist permits listed domains only. Blacklist blocks listed domains and permits other web domains.</p>
+                  <p id="domain-filter-help">Off applies no rules. Whitelist permits matching addresses only. Blacklist blocks matching addresses.</p>
                 </div>
                 <div class="setting">
-                  <label for="domain-filter-entries">Domains or URLs</label>
-                  <textarea id="domain-filter-entries" rows="4" spellcheck="false" autocomplete="off" aria-describedby="domain-filter-entries-help" placeholder="example.com"></textarea>
-                  <p id="domain-filter-entries-help">Enter one per line. An entry for <code>example.com</code> also matches <code>shop.example.com</code> on any port or path.</p>
+                  <label for="domain-filter-entries">URLs, domains, or patterns</label>
+                  <textarea id="domain-filter-entries" rows="4" spellcheck="false" autocomplete="off" aria-describedby="domain-filter-entries-help" placeholder="http://127.0.0.1:3080/*"></textarea>
+                  <p id="domain-filter-entries-help">Enter one rule per line. A full URL matches exactly, including any query or fragment. Use <code>http://127.0.0.1:3080/*</code> for all pages on that origin. <code>example.com</code> includes its subdomains. <code>*.example.com</code> matches subdomains only.</p>
                 </div>
               </div>
               <div class="actions">
-                <button type="submit" class="primary">Save domain filter</button>
+                <button type="submit" class="primary">Save site access rules</button>
                 <p id="domain-filter-status" class="status" role="status" aria-live="polite"></p>
               </div>
             </form>
