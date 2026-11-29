@@ -42,7 +42,9 @@ const FIXTURES = [
   ['a CSV with a URL fragment', 'data:text/csv,a%2Cb%0A1%2C2#row=2', 'text/csv'],
   ['a Base64 PNG with a URL fragment', 'data:image/png;base64,' + png.toString('base64') + '#preview', 'image/png'],
   ['Base64 with spaces before the base64 token and line breaks', 'data:application/pdf ; base64,' + Buffer.from('%PDF-1.7 x').toString('base64').replace(/(.{4})/gu, '$1\n'), 'application/pdf'],
-  ['a data: URL without a MIME type', 'data:,Hello%2C%20World', 'text/plain'],
+  ['a data: URL without a MIME type', 'data:,Hello%2C%20World', 'text/plain;charset=US-ASCII'],
+  ['a data: URL with parameters but no MIME essence', 'data:;charset=utf-8,' + encodeURIComponent('héllo'), 'text/plain;charset=utf-8'],
+  ['Base64 without a MIME type', 'data:;base64,' + Buffer.from('hi').toString('base64'), 'text/plain;charset=US-ASCII'],
 ]
 
 describe('the skill data: URL recipe', () => {
@@ -54,7 +56,8 @@ describe('the skill data: URL recipe', () => {
         assert.match(url, /^blob:/u)
         const blob = await blobFor(url)
         assert.deepEqual(blob.bytes, expected)
-        assert.equal(blob.type, type)
+        // The Blob type getter normalizes case, so compare the MIME type itself.
+        assert.equal(blob.type.toLowerCase(), type.toLowerCase())
       } finally {
         URL.revokeObjectURL(url)
       }

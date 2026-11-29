@@ -9,6 +9,42 @@ const ZIP = bytes('PK\x03\x04\x14\0\0\0')
 // Shape of the page amazon.fr returned with HTTP 200 for an expired invoice link.
 const AMAZON_ERROR = bytes('\n\n<html>\n<head>\n<title>Toutes nos excuses</title>\n<style><!--\n.serif { font-family: times,serif; }\n--></style>\n</head>\n<body>Une erreur de syst&egrave;me interne a &eacute;t&eacute; d&eacute;cel&eacute;e.</body></html>')
 
+const crc32 = data => {
+  let crc = ~0
+  for (const byte of data) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1))
+  }
+  return ~crc >>> 0
+}
+
+/** A real minimal ZIP: stored entries, a central directory, and an EOCD, per APPNOTE.TXT. */
+function zipEntries(entries) {
+  const locals = []
+  const centrals = []
+  let offset = 0
+  for (const entry of entries) {
+    const [name, text = ''] = Array.isArray(entry) ? entry : [entry, '']
+    const nameBytes = Buffer.from(name, 'latin1')
+    const data = Buffer.from(text, 'latin1')
+    const local = Buffer.alloc(30)
+    local.write('PK\x03\x04', 0); local.writeUInt16LE(20, 4); local.writeUInt32LE(crc32(data), 14)
+    local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(nameBytes.length, 26)
+    locals.push(local, nameBytes, data)
+    const central = Buffer.alloc(46)
+    central.write('PK\x01\x02', 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6)
+    central.writeUInt32LE(crc32(data), 16); central.writeUInt32LE(data.length, 20); central.writeUInt32LE(data.length, 24)
+    central.writeUInt16LE(nameBytes.length, 28); central.writeUInt32LE(offset, 42)
+    centrals.push(central, nameBytes)
+    offset += local.length + nameBytes.length + data.length
+  }
+  const centralDirectory = Buffer.concat(centrals)
+  const eocd = Buffer.alloc(22)
+  eocd.write('PK\x05\x06', 0); eocd.writeUInt16LE(entries.length, 8); eocd.writeUInt16LE(entries.length, 10)
+  eocd.writeUInt32LE(centralDirectory.length, 12); eocd.writeUInt32LE(offset, 16)
+  return Buffer.concat([...locals, centralDirectory, eocd])
+}
+
 describe('content detection', () => {
   it('recognises binary signatures', () => {
     assert.equal(detectKind(PDF), 'pdf')
@@ -36,6 +72,13 @@ describe('content detection', () => {
     assert.equal(detectKind(bytes('<abc,def\n1,2')), 'text')
   })
 
+  it('checks the exact ZIP signature before the permissive PDF header', () => {
+    const zipOfPdfs = zipEntries(['inv-1.pdf', ['inv-2.pdf', '%PDF-1.4 stored uncompressed']])
+    assert.equal(detectKind(zipOfPdfs), 'zip')
+    assert.equal(verifyContent({ fileName: 'download', contentType: undefined, data: zipOfPdfs }).fileName, 'download.zip')
+    assert.equal(detectKind(bytes('\r\n\r\n%PDF-1.7')), 'pdf') // a plain PDF is unaffected
+  })
+
   it('separates text from unrecognised binary', () => {
     assert.equal(detectKind(bytes('date,amount\n2026-11-18,42.00\n')), 'text')
     assert.equal(detectKind(bytes('{"ok":true}')), 'text')
@@ -45,6 +88,9 @@ describe('content detection', () => {
   it('only trusts known extensions and specific content types', () => {
     assert.equal(expectedKindForName('invoice.PDF'), 'pdf')
     assert.equal(expectedKindForName('report.xlsx'), 'zip')
+    assert.equal(expectedKindForName('book.xlsm'), 'zip')
+    assert.equal(expectedKindForName('notes.docm'), 'zip')
+    assert.equal(expectedKindForName('deck.pptm'), 'zip')
     assert.equal(expectedKindForName('download.php'), undefined)
     assert.equal(expectedKindForName('invoice'), undefined)
     assert.equal(expectedKindForMime('application/pdf; charset=UTF-8'), 'pdf')
@@ -97,5 +143,57 @@ describe('verifyContent', () => {
 
   it('reports an unrecognised binary file under a known extension', () => {
     assert.throws(() => verifyContent({ fileName: 'a.png', contentType: 'image/png', data: bytes('\0\x01\x02\x03') }), /Expected a PNG image for a\.png, but received unrecognised binary content/u)
+  })
+})
+
+describe('naming a nameless save by the exact format', () => {
+  const nameFor = data => verifyContent({ fileName: 'download', contentType: undefined, data }).fileName
+
+  it('names Office Open XML archives by their entry names', () => {
+    assert.equal(nameFor(zipEntries(['[Content_Types].xml', 'xl/workbook.xml', 'xl/worksheets/sheet1.xml'])), 'download.xlsx')
+    assert.equal(nameFor(zipEntries(['[Content_Types].xml', 'xl/workbook.xml', 'xl/vbaProject.bin'])), 'download.xlsm')
+    assert.equal(nameFor(zipEntries(['[Content_Types].xml', 'word/document.xml'])), 'download.docx')
+    assert.equal(nameFor(zipEntries(['[Content_Types].xml', 'word/document.xml', 'word/vbaProject.bin'])), 'download.docm')
+    assert.equal(nameFor(zipEntries(['[Content_Types].xml', 'ppt/presentation.xml'])), 'download.pptx')
+    assert.equal(nameFor(zipEntries(['[Content_Types].xml', 'ppt/presentation.xml', 'ppt/vbaProject.bin'])), 'download.pptm')
+  })
+
+  it('names EPUB and OpenDocument archives by their stored mimetype entry', () => {
+    assert.equal(nameFor(zipEntries([['mimetype', 'application/epub+zip'], 'META-INF/container.xml'])), 'download.epub')
+    assert.equal(nameFor(zipEntries([['mimetype', 'application/vnd.oasis.opendocument.text'], 'content.xml'])), 'download.odt')
+    assert.equal(nameFor(zipEntries([['mimetype', 'application/vnd.oasis.opendocument.spreadsheet'], 'content.xml'])), 'download.ods')
+    assert.equal(nameFor(zipEntries([['mimetype', 'application/vnd.oasis.opendocument.presentation'], 'content.xml'])), 'download.odp')
+  })
+
+  it('keeps a generic ZIP when no format is proven: no markers, markers only in bodies, missing declarations, or unreadable archives', () => {
+    assert.equal(nameFor(zipEntries(['invoice-1.pdf', 'invoice-2.pdf'])), 'download.zip')
+    assert.equal(nameFor(zipEntries(['[Content_Types].xml', ['notes.txt', 'unzip it and edit xl/workbook.xml first']])), 'download.zip')
+    assert.equal(nameFor(zipEntries(['xl/workbook.xml'])), 'download.zip')
+    assert.equal(nameFor(zipEntries([['mimetype', 'application/whatever-custom-type'], 'content.xml'])), 'download.zip')
+    const xlsx = zipEntries(['[Content_Types].xml', 'xl/workbook.xml'])
+    assert.equal(nameFor(xlsx.subarray(0, xlsx.length - 23)), 'download.zip') // EOCD gone
+    assert.equal(nameFor(bytes('PK\x05\x06' + '\0'.repeat(18))), 'download.zip') // empty archive
+  })
+
+  it('names delimited text as CSV or TSV', () => {
+    assert.equal(nameFor(Buffer.from('date,amount\n2026-11-18,42.00\n2026-11-19,7.50\n')), 'download.csv')
+    assert.equal(nameFor(Buffer.from('a;b;c\n1;2;3\n4;5;6\n')), 'download.csv')
+    assert.equal(nameFor(Buffer.from('name\tqty\na\t2\nb\t3\n')), 'download.tsv')
+    assert.equal(nameFor(Buffer.from('date,amount\n"2026-11-18, Paris",42.00\n2026-11-19,7.50\n2026-11-20,1.00\n')), 'download.csv') // quoted comma
+    assert.equal(nameFor(Buffer.from('\ufeffdate,amount\n2026-11-18,42.00\n2026-11-19,7.50\n')), 'download.csv') // UTF-8 BOM
+    assert.equal(nameFor(Buffer.from('a,b\n1,2\n\n3,4\n')), 'download.csv') // empty line between rows
+  })
+
+  it('keeps prose, JSON and markup plain text even when lines look regular', () => {
+    assert.equal(nameFor(Buffer.from('plain prose here\nwith, a comma\nand more text\n')), 'download.txt') // ragged comma counts
+    assert.equal(nameFor(Buffer.from('a,b\n1,2\n')), 'download.txt') // only two rows
+    assert.equal(nameFor(Buffer.from('{"a":1,"b":2}\n{"a":3,"b":4}\n{"a":5,"b":6}\n')), 'download.txt') // JSON lines
+    assert.equal(nameFor(Buffer.from('<tr><td>a</td></tr>\n<tr><td>b</td></tr>\n<tr><td>c</td></tr>\n')), 'download.txt') // markup fragment
+    assert.equal(nameFor(Buffer.from('one "two, three\nfour\nfive\n')), 'download.txt') // unbalanced quotes
+  })
+
+  it('never renames a name that already has an extension', () => {
+    assert.equal(verifyContent({ fileName: 'report.xlsx', contentType: undefined, data: zipEntries(['[Content_Types].xml', 'xl/workbook.xml']) }).fileName, 'report.xlsx')
+    assert.equal(verifyContent({ fileName: 'export.csv', contentType: undefined, data: Buffer.from('a,b\n1,2\n3,4\n') }).fileName, 'export.csv')
   })
 })
