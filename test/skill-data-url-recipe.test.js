@@ -42,7 +42,7 @@ const FIXTURES = [
   ['a CSV with a URL fragment', 'data:text/csv,a%2Cb%0A1%2C2#row=2', 'text/csv'],
   ['a Base64 PNG with a URL fragment', 'data:image/png;base64,' + png.toString('base64') + '#preview', 'image/png'],
   ['Base64 with spaces before the base64 token and line breaks', 'data:application/pdf ; base64,' + Buffer.from('%PDF-1.7 x').toString('base64').replace(/(.{4})/gu, '$1\n'), 'application/pdf'],
-  ['a data: URL without a MIME type', 'data:,Hello%2C%20World', 'text/plain'],
+  ['a data: URL without a MIME type', 'data:,Hello%2C%20World', 'text/plain;charset=us-ascii'],
 ]
 
 describe('the skill data: URL recipe', () => {

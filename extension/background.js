@@ -8181,7 +8181,7 @@ async function fetchFileWithTabSession(params) {
   if (!isRecord(payload)) throw new Error('The tab returned no download result')
   if (payload.blockedByCors === true) {
     // Backstop: fetchFileAsBase64 never reports a blob: URL as CORS-blocked. The service worker cannot read a page's blob: URL, so it is never retried there.
-    if (url.startsWith('blob:')) throw new Error('The blob: URL could not be read from this tab. It may have been revoked, or it was created in another tab or frame: pass the tabId/frameId of the page that created it, and save before the page revokes it.')
+    if (url.startsWith('blob:')) throw new Error('The blob: URL could not be read from this tab. It may have been revoked, or it was created in a frame this tab cannot read (a cross-origin iframe): pass the tabId and frameId of the creating frame, and save before the page revokes it.')
     return { tabId, frameId, needsApproval: 'cors-retry', url, retryToken: issueFetchRetryToken(tabId, url) }
   }
   if (typeof payload.error === 'string') throw new Error(payload.error)
@@ -8305,7 +8305,7 @@ async function fetchFileAsBase64(url, maxBytes, via, redirect = 'follow') {
   // A blob: URL is readable only by the frame that created it: never probe it
   // with no-cors, and never report it as CORS-blocked (which would invite a retry).
   const isBlob = url.startsWith('blob:')
-  const blobError = { error: 'The blob: URL could not be read from this tab. It may have been revoked, or it was created in another tab or frame: pass the tabId/frameId of the page that created it, and save before the page revokes it.' }
+  const blobError = { error: 'The blob: URL could not be read from this tab. It may have been revoked, or it was created in a frame this tab cannot read (a cross-origin iframe): pass the tabId and frameId of the creating frame, and save before the page revokes it.' }
   let response
   try {
     response = await fetch(url, { credentials: 'include', cache: 'no-store', redirect })

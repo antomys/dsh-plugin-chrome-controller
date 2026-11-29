@@ -222,7 +222,7 @@ describe('blob: URLs', () => {
 
   it('turns a CORS-blocked or failed page result into an explicit error, not a retry token', async () => {
     const flow = loadRetryFlow({ pagePayload: { blockedByCors: true } })
-    await assert.rejects(flow.fetchFileWithTabSession({ tabId: 7, url: blobUrl }), /^Error: The blob: URL could not be read from this tab\. It may have been revoked, or it was created in another tab or frame/u)
+    await assert.rejects(flow.fetchFileWithTabSession({ tabId: 7, url: blobUrl }), /^Error: The blob: URL could not be read from this tab\. It may have been revoked, or it was created in a frame this tab cannot read \(a cross-origin iframe\)/u)
   })
 
   it('fetchFileAsBase64 reads a blob: URL, and reports a revoked one without probing no-cors', async () => {
