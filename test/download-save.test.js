@@ -226,6 +226,18 @@ describe('dsh_browser_save_file', () => {
     assert.equal((await pending).relativePath, '.tmp/downloads/download.pdf')
   })
 
+  it('names a nameless blob: save with the exact format the bytes prove', async () => {
+    context = fakePluginContext({ root })
+    await apply(context)
+    const blobUrl = 'blob:https://www.shop.test/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
+    const csv = Buffer.from('date,amount\n2026-11-18,42.00\n2026-11-19,7.50\n')
+    const answer = await pairAndAnswer(context, () => ({ via: 'page', finalUrl: blobUrl, contentType: 'text/csv', bytes: csv.length, base64: csv.toString('base64') }))
+    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: blobUrl }, exec())
+    await answer()
+    assert.equal((await pending).relativePath, '.tmp/downloads/download.csv')
+    assert.deepEqual(await readFile(join(root, '.tmp', 'downloads', 'download.csv')), csv)
+  })
+
   it('asks for a filename when a blob: save has no recognisable content, and writes nothing', async () => {
     context = fakePluginContext({ root })
     await apply(context)
