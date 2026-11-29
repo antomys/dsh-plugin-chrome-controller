@@ -1743,15 +1743,15 @@ function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETT
     throw new Error('interActionDelayMs must be an integer between 0 and 1000')
   }
   const specs = {
-    click: { method: 'page.click', required: [], allowed: ['selector', 'x', 'y'] },
+    click: { method: 'page.click', required: [], allowed: ['selector', 'xpath', 'text', 'index', 'x', 'y'] },
     type_human: { method: 'page.typeHuman', required: ['text'], allowed: ['text', 'selector', 'delayMs'] },
     type_fast: { method: 'page.typeFast', required: ['text'], allowed: ['text', 'selector'] },
     fill: { method: 'page.fill', required: ['selector', 'text'], allowed: ['selector', 'text', 'delayMs'] },
     paste: { method: 'page.paste', required: ['text'], allowed: ['text', 'selector'] },
     keypress: { method: 'page.keypress', required: ['key'], allowed: ['key'] },
-    mouse_move: { method: 'page.mouseMove', required: [], allowed: ['selector', 'x', 'y'] },
+    mouse_move: { method: 'page.mouseMove', required: [], allowed: ['selector', 'xpath', 'text', 'index', 'x', 'y'] },
     drag: { method: 'page.drag', required: [], allowed: ['fromSelector', 'toSelector', 'fromX', 'fromY', 'toX', 'toY', 'durationMs'] },
-    scroll: { method: 'page.scroll', required: [], allowed: ['selector', 'frameId', 'containerSelector', 'deltaX', 'deltaY'] },
+    scroll: { method: 'page.scroll', required: [], allowed: ['selector', 'xpath', 'text', 'index', 'frameId', 'containerSelector', 'deltaX', 'deltaY'] },
     navigate: { method: 'page.navigate', required: ['url'], allowed: ['url'] },
     back: { method: 'page.back', required: [], allowed: [] },
     forward: { method: 'page.forward', required: [], allowed: [] },
@@ -1803,19 +1803,15 @@ function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETT
           : typeof value === expected
       if (!valid) throw new Error('Sequence step ' + String(index + 1) + ' has invalid ' + key)
     }
-    if (step.action === 'click' && stepParams.selector === undefined
-      && !(Number.isFinite(stepParams.x) && Number.isFinite(stepParams.y))) {
-      throw new Error('Sequence click step ' + String(index + 1) + ' requires a selector or both x and y')
-    }
-    if (step.action === 'click' && stepParams.selector !== undefined
-      && (stepParams.x !== undefined || stepParams.y !== undefined)) {
-      throw new Error('Sequence click step ' + String(index + 1) + ' must use a selector or coordinates, not both')
-    }
-    if (step.action === 'mouse_move') {
-      const hasSelector = stepParams.selector !== undefined
+    if (step.action === 'click' || step.action === 'mouse_move') {
+      const mode = requireTargetDeclaration(stepParams)
+      const hasElement = mode !== undefined
       const hasCoordinates = stepParams.x !== undefined || stepParams.y !== undefined
-      if (hasSelector === hasCoordinates || (hasCoordinates && !(Number.isFinite(stepParams.x) && Number.isFinite(stepParams.y)))) {
-        throw new Error('Sequence mouse_move step ' + String(index + 1) + ' requires a selector or both coordinates')
+      if (hasElement === hasCoordinates) {
+        throw new Error('Sequence ' + step.action + ' step ' + String(index + 1) + ' requires one element target or both coordinates')
+      }
+      if (hasCoordinates && !(Number.isFinite(stepParams.x) && Number.isFinite(stepParams.y))) {
+        throw new Error('Sequence ' + step.action + ' step ' + String(index + 1) + ' requires both finite coordinates')
       }
     }
     if (step.action === 'scroll') {
