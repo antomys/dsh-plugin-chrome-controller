@@ -308,10 +308,22 @@ Saving a blob: URL: some "Download" buttons build the file in the page with `URL
 {"tabId":42,"url":"blob:https://example.com/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11","filename":"invoice.pdf"}
 ```
 
-If the page gives you a `data:` URL instead (an `<a href="data:…">` or an image source), do not pass it to the tool or copy it out of the page. Decode it into a blob in place with `dsh_browser_evaluate` on the top-level page (no `frameId`), then save the returned `blob:` URL. Adjust the selector to the element that holds the `data:` URL. The recipe decodes the URL instead of fetching it, so a page's Content Security Policy cannot block it:
+If the page gives you a `data:` URL instead (an `<a href="data:…">` link or an `<img src="data:…">` image), do not pass it to the tool or copy it out of the page. Decode it into a temporary blob in place, save that, then revoke it:
+
+1. Call `dsh_browser_evaluate` on the top-level page (no `frameId`) with the expression below. Change its two final arguments to a CSS selector for the element and the attribute holding the URL: `href` for a link, `src` for an image. It returns a `blob:` URL, and throws if that attribute holds no `data:` URL. It decodes the URL the way the browser does (fragment dropped, percent-escapes and Base64 decoded to bytes) instead of fetching it, so a page's Content Security Policy cannot block it.
+2. Pass the returned URL to `dsh_browser_save_file`, with the original `filename` when the page offers one (often the link's `download` attribute).
+3. Whether the save succeeded or failed, revoke that URL with `dsh_browser_evaluate`. Revoke only URLs this recipe returned, never a blob the page created.
 
 ```json
-{"tabId":42,"expression":"(u => { const i = u.indexOf(','), meta = u.slice(5, i), body = u.slice(i + 1); const bytes = /;base64$/i.test(meta) ? Uint8Array.from(atob(body), c => c.charCodeAt(0)) : new TextEncoder().encode(decodeURIComponent(body)); return window.__u = URL.createObjectURL(new Blob([bytes], { type: meta.split(';')[0] })) })(document.querySelector('a[download]').href)"}
+{"tabId":42,"expression":"((selector, attribute) => { const raw = document.querySelector(selector)?.getAttribute(attribute); if (!raw || !/^\\s*data:/i.test(raw)) throw new TypeError(selector + ' has no data: URL in its ' + attribute + ' attribute'); const url = new URL(raw, document.baseURI), body = url.pathname + url.search, comma = body.indexOf(','); if (comma < 0) throw new TypeError('Malformed data: URL'); let type = body.slice(0, comma).trim(); const base64 = /; *base64$/i.test(type); if (base64) type = type.replace(/; *base64$/i, '').trimEnd(); if (type === '' || type.startsWith(';')) type = 'text/plain' + type; let bytes = body.slice(comma + 1).replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))); if (base64) bytes = atob(bytes); return URL.createObjectURL(new Blob([Uint8Array.from(bytes, c => c.charCodeAt(0))], { type })); })('a[download]', 'href')"}
+```
+
+```json
+{"tabId":42,"url":"blob:https://example.com/9d2f1c3a-5b7e-4c1d-8a6f-2e4b0c9d7a15","filename":"chart.png"}
+```
+
+```json
+{"tabId":42,"expression":"URL.revokeObjectURL('blob:https://example.com/9d2f1c3a-5b7e-4c1d-8a6f-2e4b0c9d7a15')"}
 ```
 
 This only works in the top-level page: `dsh_browser_evaluate` with a `frameId` cannot run it, since the extension's content security policy blocks compiling an expression in a frame. For a `data:` URL inside an iframe, ask the user to download the file instead.
