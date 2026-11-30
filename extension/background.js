@@ -781,58 +781,119 @@ async function resolveElementPoint(target, params) {
 }
 
 /**
- * Resolve an element declaration ({ selector }, { xpath }, or { text, index })
- * to the viewport point a real pointer action would hit, after scrolling the
- * element into view, and return its fresh page-side state. Reusable by any tool
- * that targets an element, including tools that click a target to capture what
- * it produces.
+ * Resolve an XPath or visible-text declaration to the DOM node it selects. The
+ * page-side collection keeps a reference to every matched element, and the
+ * chosen one becomes a CDP nodeId, so later steps act on that exact node rather
+ * than looking it up again: a row redrawn into the same place is a different
+ * node and is never clicked in its place. Callers scroll and measure the node
+ * with the same helpers a CSS selector target uses, and check it again
+ * immediately before the pointer acts (requireTargetStillAtPoint).
  */
-async function resolveElementTarget(tabIdValue, declaration, debuggee) {
-  const tabId = requireTabId(tabIdValue)
-  if (debuggee !== undefined) return resolveElementTargetFor(tabId, declaration, debuggee)
-  return withDebugger(tabId, target => resolveElementTargetFor(tabId, declaration, target))
+let targetObjectGroupSequence = 0
+
+async function resolveElementTarget(declaration, debuggee) {
+  const mode = requireTargetDeclaration(declaration)
+  if (mode !== 'xpath' && mode !== 'text') throw new Error('Provide an xpath or text target')
+  const text = mode === 'text' ? normalizeText(declaration.text) : undefined
+  const query = text === undefined ? { xpath: declaration.xpath } : { text }
+  const objectGroup = 'dsh-target-' + String(++targetObjectGroupSequence)
+  try {
+    const evaluated = await debuggerCommand(debuggee, 'Runtime.evaluate', {
+      expression: '(' + collectTargetCandidates.toString() + ')(' + JSON.stringify(query) + ')',
+      objectGroup,
+      returnByValue: false,
+    })
+    const collectionId = evaluated?.result?.objectId
+    if (evaluated?.exceptionDetails !== undefined || typeof collectionId !== 'string') {
+      throw new Error('The page could not be searched for the target')
+    }
+    const collected = (await callRemoteFunction(debuggee, collectionId, READ_TARGET_COLLECTION_FUNCTION, [], { objectGroup }))?.value
+    if (isRecord(collected) && typeof collected.error === 'string') throw new Error(collected.error)
+    if (!isRecord(collected) || !Array.isArray(collected.candidates)) {
+      throw new Error('Chrome returned no element candidates')
+    }
+    const { selected, index } = selectElementTarget(collected.candidates, {
+      text,
+      index: declaration.index,
+      matchCount: collected.matchCount,
+      truncated: collected.truncated === true,
+    })
+    const element = await callRemoteFunction(debuggee, collectionId, READ_TARGET_ELEMENT_FUNCTION,
+      [{ value: selected.index }], { objectGroup, returnByValue: false })
+    if (typeof element?.objectId !== 'string') throw staleTargetError('it is no longer in the document')
+    await debuggerCommand(debuggee, 'DOM.getDocument', { depth: 0 })
+    const { nodeId } = await debuggerCommand(debuggee, 'DOM.requestNode', { objectId: element.objectId })
+    if (!Number.isInteger(nodeId) || nodeId === 0) throw staleTargetError('it is no longer in the document')
+    return {
+      mode,
+      nodeId,
+      result: { xpath: selected.xpath, ...(text === undefined ? {} : { text }), index },
+    }
+  } finally {
+    await debuggerCommand(debuggee, 'Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
+  }
 }
 
-async function resolveElementTargetFor(tabId, declaration, debuggee) {
-  requireTargetDeclaration(declaration)
-  if (declaration.selector !== undefined) {
-    requireCssSelector(declaration.selector)
-    const point = await resolveElementPoint(debuggee, { selector: declaration.selector })
-    return { mode: 'selector', selector: declaration.selector, x: point.x, y: point.y }
+const READ_TARGET_COLLECTION_FUNCTION = `function () {
+  return { error: this.error, candidates: this.candidates, matchCount: this.matchCount, truncated: this.truncated }
+}`
+
+const READ_TARGET_ELEMENT_FUNCTION = `function (position) {
+  return this.elements?.[position] ?? null
+}`
+
+/**
+ * Resolve where a pointer action reaches an element target: the CSS selector or
+ * the XPath/text node, scrolled into view and hit-tested. Returns the nodeId so
+ * the action can check the same node again just before it acts.
+ */
+async function resolveTargetPoint(target, params, mode) {
+  if (mode === 'selector') {
+    const nodeId = await querySelectorNode(target, params.selector)
+    return { nodeId, ...await resolveNodeClickPoint(target, nodeId), result: { selector: params.selector } }
   }
-  const text = declaration.text === undefined ? undefined : normalizeText(declaration.text)
-  const query = text === undefined ? { xpath: declaration.xpath } : { text }
-  const collected = await runInFrame(tabId, 0, collectTargetCandidates, [query])
-  if (isRecord(collected) && typeof collected.error === 'string') throw new Error(collected.error)
-  if (!isRecord(collected) || !Array.isArray(collected.candidates)) {
-    throw new Error('Chrome returned no element candidates')
-  }
-  const { selected, index } = selectElementTarget(collected.candidates, {
-    text,
-    index: declaration.index,
-    matchCount: collected.matchCount,
-  })
-  const measured = await runInFrame(tabId, 0, measureTargetElement, [selected.xpath])
-  if (!isRecord(measured) || measured.found !== true || !isRecord(measured.center)) {
-    throw new Error('The selected element is no longer in the document')
-  }
-  debuggerTargetsNeedingFreshCoordinates.delete(debuggee)
-  return {
-    mode: text === undefined ? 'xpath' : 'text',
-    xpath: selected.xpath,
-    ...(text === undefined ? {} : { text }),
-    index,
-    x: measured.center.x,
-    y: measured.center.y,
-    bounds: measured.bounds,
-    visible: measured.visible === true,
-    disabled: measured.disabled === true,
-    pointerEvents: measured.pointerEvents,
-    viewportWidth: measured.viewportWidth,
-    viewportHeight: measured.viewportHeight,
-    hit: measured.hit === true,
+  const resolved = await resolveElementTarget(params, target)
+  return { nodeId: resolved.nodeId, ...await resolveSelectedNodePoint(target, resolved.nodeId), result: resolved.result }
+}
+
+/**
+ * resolveNodeClickPoint for a node chosen by XPath or text: when the node left
+ * the document while it was scrolled or measured, report a stale target rather
+ * than a covered one, since what now sits at that point is a different element.
+ */
+async function resolveSelectedNodePoint(target, nodeId) {
+  try {
+    return await resolveNodeClickPoint(target, nodeId)
+  } catch (error) {
+    const connected = await callNodeFunction(target, nodeId, 'function () { return this.isConnected && this.ownerDocument === document }')
+      .catch(() => false)
+    if (connected !== true) throw staleTargetError('it is no longer in the document')
+    throw error
   }
 }
+
+function staleTargetError(reason) {
+  return new Error('Stale target: the selected element changed before the pointer acted (' + reason
+    + '). Nothing was pressed. Resolve the target again and retry.')
+}
+
+/**
+ * Check, immediately before a press or hover lands, that the node chosen
+ * earlier is still connected in the same document and is what the pointer
+ * would hit at (x, y). Throws a stale-target error otherwise, so a replacement
+ * element drawn into the same place never receives the action.
+ */
+async function requireTargetStillAtPoint(target, nodeId, x, y) {
+  let state
+  try {
+    state = await callNodeFunction(target, nodeId, TARGET_STILL_AT_POINT_FUNCTION, [x, y])
+  } catch {
+    throw staleTargetError('it is no longer in the document')
+  }
+  if (state === 'detached') throw staleTargetError('it is no longer in the document')
+  if (state !== 'hit') throw staleTargetError('another element is now at its click point')
+}
+
 
 /** Resolve a CSS selector against the main document and require exactly one match. */
 async function querySelectorNode(target, selector) {
@@ -922,13 +983,21 @@ const SCROLL_TO_VIEW_FUNCTION = `function () {
   }
 }`
 
-/** Injected: collect descriptors for elements matching an XPath or visible text. */
+const TARGET_STILL_AT_POINT_FUNCTION = `function (x, y) {
+  if (!this.isConnected || this.ownerDocument !== document) return 'detached'
+  const hitTest = ${CLICK_HIT_TEST_FUNCTION}
+  return hitTest.call(this, x, y) === true ? 'hit' : 'covered'
+}`
+
 /**
- * Injected into the main frame: describe the elements matching an XPath query
+ * Evaluated in the main frame: describe the elements matching an XPath query
  * or a visible-text query. Text matching uses the rendered text (whitespace
  * collapsed, case-insensitive) and page.find's visibility rules. Visible
  * candidates come first so the pure ranking module and `index` share one stable
  * list; hidden matches follow so the tool can report that they were skipped.
+ * `elements[i]` is the live element behind `candidates[i]`, kept so the caller
+ * acts on the exact node it selected. `truncated` is true when a scan or
+ * candidate limit stopped before every match was examined.
  */
 function collectTargetCandidates(query) {
   const MAX_SCANNED = 50_000
@@ -940,14 +1009,18 @@ function collectTargetCandidates(query) {
     const inner = element.innerText
     return typeof inner === 'string' && inner !== '' ? inner : (element.textContent ?? '')
   }
+  let scanTruncated = false
   const resolveMatches = () => {
     if (typeof query.xpath === 'string') {
       const result = document.evaluate(query.xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null)
       const matches = []
       for (let index = 0; index < result.snapshotLength; index++) {
+        if (matches.length >= MAX_MATCHES) {
+          scanTruncated = true
+          break
+        }
         const node = result.snapshotItem(index)
         if (node instanceof Element) matches.push(node)
-        if (matches.length >= MAX_CANDIDATES) break
       }
       return matches
     }
@@ -955,7 +1028,10 @@ function collectTargetCandidates(query) {
     const matches = []
     let scanned = 0
     for (const element of document.querySelectorAll('*')) {
-      if (matches.length >= MAX_MATCHES || scanned >= MAX_SCANNED) break
+      if (matches.length >= MAX_MATCHES || scanned >= MAX_SCANNED) {
+        scanTruncated = true
+        break
+      }
       scanned++
       if (collapse(renderedText(element)).toLowerCase().includes(needle)) matches.push(element)
     }
@@ -991,6 +1067,7 @@ function collectTargetCandidates(query) {
   if (matches === null) return { error: 'The XPath expression is invalid' }
   const visibleEntries = []
   const hiddenEntries = []
+  let visibleTruncated = false
   for (const element of matches) {
     const rect = element.getBoundingClientRect()
     const style = getComputedStyle(element)
@@ -1000,6 +1077,7 @@ function collectTargetCandidates(query) {
     const entry = { element, rect, visible }
     if (visible) {
       if (visibleEntries.length < MAX_CANDIDATES) visibleEntries.push(entry)
+      else visibleTruncated = true
     } else if (hiddenEntries.length < MAX_CANDIDATES) hiddenEntries.push(entry)
   }
   const visibleElements = visibleEntries.map(entry => entry.element)
@@ -1022,41 +1100,12 @@ function collectTargetCandidates(query) {
       depth: depthOf(entry.element),
     }
   }
+  const entries = visibleEntries.concat(hiddenEntries)
   return {
-    candidates: visibleEntries.concat(hiddenEntries).map(describe),
+    candidates: entries.map(describe),
+    elements: entries.map(entry => entry.element),
     matchCount: matches.length,
-    truncated: matches.length >= MAX_MATCHES,
-  }
-}
-
-/**
- * Injected into the main frame: scroll an XPath target into view and measure it.
- * Re-locating by absolute XPath keeps the second page-side call independent of
- * the first candidate collection, so a layout change cannot swap the element.
- */
-function measureTargetElement(xpath) {
-  const node = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue
-  if (!(node instanceof Element)) return { found: false }
-  node.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
-  const rect = node.getBoundingClientRect()
-  const style = getComputedStyle(node)
-  const x = rect.left + rect.width / 2
-  const y = rect.top + rect.height / 2
-  const hit = document.elementFromPoint(x, y)
-  return {
-    found: true,
-    visible: style.display !== 'none' && style.visibility !== 'hidden'
-      && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0
-      && node.getClientRects().length > 0,
-    disabled: node.disabled === true || node.matches(':disabled')
-      || node.getAttribute('aria-disabled')?.toLowerCase() === 'true'
-      || node.closest('[inert]') !== null,
-    pointerEvents: style.pointerEvents,
-    bounds: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
-    center: { x, y },
-    viewportWidth: window.innerWidth,
-    viewportHeight: window.innerHeight,
-    hit: hit === node || (hit !== null && node.contains(hit)),
+    truncated: scanTruncated || visibleTruncated,
   }
 }
 
@@ -3193,17 +3242,18 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       const deltaY = params.deltaY ?? 0
       if (mode === 'xpath' || mode === 'text') {
         return withDebugger(tabId, async target => {
-          const resolved = await resolveElementTarget(tabId, params, target)
-          if (resolved.visible !== true) {
+          const resolved = await resolveElementTarget(params, target)
+          const info = await callNodeFunction(target, resolved.nodeId, SCROLL_TO_VIEW_FUNCTION)
+          if (!isRecord(info) || info.visible !== true) {
             throw new Error('The selected element could not be brought into the viewport')
           }
+          debuggerTargetsNeedingFreshCoordinates.delete(target)
           return {
-            tabId, scrolled: true, xpath: resolved.xpath,
-            ...(mode === 'text' ? { text: resolved.text } : {}),
-            index: resolved.index,
-            x: resolved.x, y: resolved.y,
-            viewportWidth: resolved.viewportWidth,
-            viewportHeight: resolved.viewportHeight,
+            tabId, scrolled: true, ...resolved.result,
+            x: (info.left + info.right) / 2,
+            y: (info.top + info.bottom) / 2,
+            viewportWidth: info.width,
+            viewportHeight: info.height,
           }
         })
       }
@@ -3262,30 +3312,11 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         let x = params.x
         let y = params.y
         let elementResult = {}
-        if (mode === 'xpath' || mode === 'text') {
-          const resolved = await resolveElementTarget(tabId, params, target)
-          if (resolved.visible !== true) {
-            throw new Error('The selected element could not be brought into the viewport')
-          }
-          if (resolved.disabled === true) throw new Error('The selected element is disabled')
-          if (resolved.pointerEvents === 'none') throw new Error('The selected element does not receive pointer events')
-          if (resolved.x < 0 || resolved.y < 0
-            || resolved.x >= resolved.viewportWidth || resolved.y >= resolved.viewportHeight) {
-            throw new Error('The selected element is outside the viewport after scrolling')
-          }
-          if (resolved.hit !== true) throw new Error('The selected element is covered at its click point')
-          x = resolved.x
-          y = resolved.y
-          elementResult = {
-            xpath: resolved.xpath,
-            ...(mode === 'text' ? { text: resolved.text } : {}),
-            index: resolved.index,
-          }
-        } else if (hasSelector) {
-          const nodeId = await querySelectorNode(target, params.selector)
-          const point = await resolveNodeClickPoint(target, nodeId)
-          x = point.x
-          y = point.y
+        let nodeId
+        if (hasElement) {
+          const point = await resolveTargetPoint(target, params, mode)
+          ;({ nodeId, x, y } = point)
+          elementResult = point.result
         } else {
           if (debuggerTargetsNeedingFreshCoordinates.has(target)) {
             throw new Error('Chrome changed the page viewport when browser control connected. Take a fresh screenshot or use a CSS selector, then retry.')
@@ -3295,11 +3326,15 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
             throw new Error('Click coordinates are outside the viewport. Scroll the target into view and use current viewport coordinates.')
           }
         }
-        if (animate) await dispatchClickAt(target, tabId, x, y)
-        return {
-          tabId, clicked: true, ...elementResult,
-          ...(hasSelector ? { selector: params.selector } : {}), x, y,
+        // The press goes to the node chosen above or to nothing: after the
+        // cursor animation it is checked again, so a replacement drawn into
+        // the same place is never clicked.
+        if (animate) {
+          await dispatchClickAt(target, tabId, x, y, nodeId === undefined
+            ? undefined
+            : () => requireTargetStillAtPoint(target, nodeId, x, y))
         }
+        return { tabId, clicked: true, ...elementResult, x, y }
       })
     }
     case 'page.drag': {
@@ -3459,19 +3494,12 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         let x = params.x
         let y = params.y
         let elementResult = {}
+        let nodeId
         if (mode === 'xpath' || mode === 'text') {
-          const resolved = await resolveElementTarget(tabId, params, target)
-          if (resolved.visible !== true) {
-            throw new Error('The selected element could not be brought into the viewport')
-          }
-          if (resolved.disabled === true) throw new Error('The selected element is disabled')
-          x = resolved.x
-          y = resolved.y
-          elementResult = {
-            xpath: resolved.xpath,
-            ...(mode === 'text' ? { text: resolved.text } : {}),
-            index: resolved.index,
-          }
+          const resolved = await resolveElementTarget(params, target)
+          nodeId = resolved.nodeId
+          ;({ x, y } = await resolveSelectedNodePoint(target, nodeId))
+          elementResult = resolved.result
         } else if (hasSelector) {
           const point = await resolveElementPoint(target, { selector: params.selector })
           x = point.x
@@ -3485,6 +3513,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           throw new Error('Mouse coordinates are outside the viewport. Scroll the target into view and use current viewport coordinates.')
         }
         if (animate) await visualCursorMove(tabId, x, y, true)
+        if (nodeId !== undefined) await requireTargetStillAtPoint(target, nodeId, x, y)
         await debuggerCommand(target, 'Input.dispatchMouseEvent', {
           type: 'mouseMoved', x, y, button: 'none', buttons: 0, modifiers: 0,
         })

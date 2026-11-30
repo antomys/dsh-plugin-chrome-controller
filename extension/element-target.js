@@ -33,18 +33,27 @@ export function isInteractive(candidate) {
  * the button around it. `index` picks an entry of that visible candidate
  * list, which is the escape hatch when several elements match.
  *
+ * `truncated` says the page stopped scanning before it examined every match
+ * (a scan or candidate limit). The visible list is then partial, so neither a
+ * unique match nor an `index` position can be trusted, and the call fails with
+ * a request for a narrower target instead of choosing one.
+ *
  * Returns { selected, candidates, index } where `candidates` are the visible
  * candidates in list order and `index` is the selected position in that list
  * (the value a retry would pass as `index`), or throws an Error whose message
  * lists those candidates.
  */
-export function selectElementTarget(candidates, { text, index, matchCount } = {}) {
+export function selectElementTarget(candidates, { text, index, matchCount, truncated = false } = {}) {
   if (!Array.isArray(candidates)) throw new Error('No element candidates were collected')
   const visible = candidates.filter(candidate => candidate?.visible === true)
   const ordered = text === undefined ? visible : rankTextCandidates(visible)
   const total = Number.isSafeInteger(matchCount) ? matchCount : candidates.length
   const kind = text === undefined ? 'xpath' : 'text'
   const label = describeTarget(kind, text)
+  if (truncated) {
+    throw new Error('The ' + label + ' matched too many elements to scan (stopped after '
+      + String(total) + ' matches), so a unique target cannot be established. Use a narrower XPath or text.')
+  }
   if (index !== undefined) {
     if (!Number.isSafeInteger(index) || index < 0) throw new Error('index must be a non-negative integer')
     if (index >= ordered.length) {

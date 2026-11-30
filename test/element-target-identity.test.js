@@ -1,0 +1,262 @@
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { describe, it } from 'node:test'
+import { createContext, runInContext } from 'node:vm'
+import { MAX_TEXT_CHARS, MAX_XPATH_CHARS, normalizeText, selectElementTarget } from '../extension/element-target.js'
+import { SENSITIVE_QUERY_KEY } from '../extension/evaluation-sanitize.js'
+import { DOMAIN_FILTER_KEY, compileDomainFilter } from '../extension/origin.js'
+
+// Click, hover, and scroll by XPath or text must act on the element that was
+// selected, not on whatever sits at its position later. These tests run the
+// service worker's page.click / page.mouseMove / page.scroll against a fake page
+// and a fake Chrome debugger that resolves remote objects like CDP does.
+
+async function browserWorkerSource() {
+  const source = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
+  return source.slice(0, source.indexOf('chrome.runtime.onInstalled.addListener'))
+    .replace(/^import\s[\s\S]*?from\s+'[^']+'\r?\n/gmu, '')
+}
+
+class FakeElement {
+  constructor(document, { tag = 'button', text = '', rect, interactive = true } = {}) {
+    this.ownerDocument = document
+    this.tagName = tag.toUpperCase()
+    this.innerText = text
+    this.textContent = text
+    this.rect = rect
+    this.interactive = interactive
+    this.parentElement = null
+    this.parentNode = null
+    this.children = []
+    this.nodeType = 1
+    this.disabled = false
+  }
+
+  get isConnected() { return this.ownerDocument.connected.has(this) }
+  get previousElementSibling() {
+    const siblings = this.parentElement?.children ?? []
+    return siblings[siblings.indexOf(this) - 1] ?? null
+  }
+  getBoundingClientRect() {
+    const { x, y, width, height } = this.rect
+    return { left: x, top: y, right: x + width, bottom: y + height, width, height }
+  }
+  getClientRects() { return [this.getBoundingClientRect()] }
+  getAttribute() { return null }
+  matches(selector) { return selector === ':disabled' ? false : this.interactive }
+  closest() { return null }
+  contains(other) { return other === this }
+  getRootNode() { return this.ownerDocument }
+  scrollIntoView() {}
+}
+
+/**
+ * A page with a body that holds rows. `redraw(row)` replaces a row with a new
+ * element of the same text at the same place, as a framework re-render does.
+ */
+function fakePage(rowCount = 3) {
+  const document = { connected: new Set(), nodeType: 9 }
+  const body = new FakeElement(document, { tag: 'body', text: '', rect: { x: 0, y: 0, width: 800, height: 600 }, interactive: false })
+  const html = new FakeElement(document, { tag: 'html', rect: body.rect, interactive: false })
+  body.parentElement = html
+  body.parentNode = html
+  html.parentNode = document
+  document.documentElement = html
+  document.body = body
+  document.connected.add(html).add(body)
+  const addRow = (text, y, at = body.children.length) => {
+    const row = new FakeElement(document, { text, rect: { x: 100, y, width: 200, height: 40 } })
+    row.parentElement = body
+    row.parentNode = body
+    body.children.splice(at, 0, row)
+    document.connected.add(row)
+    return row
+  }
+  for (let index = 0; index < rowCount; index++) addRow('Download ' + String(index + 1), 50 + index * 60)
+  body.innerText = body.children.map(row => row.innerText).join('\n')
+  const all = () => [html, body, ...body.children]
+  document.querySelectorAll = selector => (selector === '*' ? all() : [])
+  document.elementFromPoint = (x, y) => [...body.children].reverse().find(row => {
+    const r = row.getBoundingClientRect()
+    return x >= r.left && x < r.right && y >= r.top && y < r.bottom
+  }) ?? body
+  document.evaluate = () => {
+    const matched = body.children
+    return { snapshotLength: matched.length, snapshotItem: index => matched[index], singleNodeValue: matched[0] ?? null }
+  }
+  return {
+    document,
+    body,
+    rows: () => body.children,
+    redraw(row) {
+      const at = body.children.indexOf(row)
+      body.children.splice(at, 1)
+      document.connected.delete(row)
+      return addRow(row.innerText, row.rect.y, at)
+    },
+    addRow,
+  }
+}
+
+function fakeChrome(page, { onMouse, onCursor } = {}) {
+  const events = []
+  const objects = new Map()
+  const nodes = new Map()
+  let nextId = 1
+  const remember = value => {
+    if (value === null || value === undefined || (typeof value !== 'object' && typeof value !== 'function')) {
+      return { value }
+    }
+    const objectId = 'obj-' + String(nextId++)
+    objects.set(objectId, value)
+    return { objectId }
+  }
+  const pageContext = createContext({
+    document: page.document,
+    window: { innerWidth: 800, innerHeight: 600 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto' }),
+    XPathResult: { ORDERED_NODE_SNAPSHOT_TYPE: 7, FIRST_ORDERED_NODE_TYPE: 9 },
+    Element: FakeElement,
+    Node: { ELEMENT_NODE: 1 },
+    ShadowRoot: class {},
+  })
+  const debuggerApi = {
+    async sendCommand(_target, method, params) {
+      switch (method) {
+        case 'Runtime.evaluate': {
+          const value = runInContext(params.expression, pageContext)
+          return { result: params.returnByValue === false ? remember(value) : { value } }
+        }
+        case 'Runtime.callFunctionOn': {
+          const self = objects.get(params.objectId)
+          if (self === undefined) throw new Error('Could not find object with given id')
+          const fn = runInContext('(' + params.functionDeclaration + ')', pageContext)
+          const value = fn.apply(self, (params.arguments ?? []).map(arg => arg.value))
+          if (params.returnByValue === false) return { result: remember(value) }
+          return { result: { value: JSON.parse(JSON.stringify(value ?? null)) } }
+        }
+        case 'Runtime.releaseObjectGroup': return {}
+        case 'DOM.getDocument': return { root: { nodeId: 1 } }
+        case 'DOM.requestNode': {
+          const nodeId = 100 + nodes.size
+          nodes.set(nodeId, objects.get(params.objectId))
+          return { nodeId }
+        }
+        case 'DOM.resolveNode': {
+          const node = nodes.get(params.nodeId)
+          if (node === undefined) throw new Error('No node with given id found')
+          return { object: remember(node) }
+        }
+        case 'DOM.getBoxModel': {
+          const r = nodes.get(params.nodeId).getBoundingClientRect()
+          return { model: { content: [r.left, r.top, r.right, r.top, r.right, r.bottom, r.left, r.bottom] } }
+        }
+        case 'Input.dispatchMouseEvent':
+          events.push(params.type)
+          onMouse?.(params)
+          return {}
+        default: throw new Error('Unexpected debugger command ' + method)
+      }
+    },
+  }
+  return { debuggerApi, events, onCursor }
+}
+
+async function workerFor(page, options) {
+  const chrome = fakeChrome(page, options)
+  const context = createContext({
+    SENSITIVE_QUERY_KEY, MAX_TEXT_CHARS, MAX_XPATH_CHARS, normalizeText, selectElementTarget,
+    AbortController, AbortSignal, URL, performance, setTimeout, clearTimeout, DOMAIN_FILTER_KEY, compileDomainFilter,
+    chrome: {
+      storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
+      tabs: { async get() { return { id: 42, url: 'https://shop.test/' } }, async sendMessage() { throw new Error('no overlay') } },
+      // The cursor overlay animates before the real pointer moves; tests use
+      // that moment to change the page while the pointer is on its way.
+      scripting: { async executeScript() { chrome.onCursor?.(); throw new Error('no overlay') } },
+      debugger: chrome.debuggerApi,
+    },
+  })
+  const run = runInContext(await browserWorkerSource()
+    + '\nactiveDebuggerTargets.set(42, { tabId: 42 })\n;executeBrowserOperationNow', context)
+  return { run: (method, params) => run(method, { tabId: 42, ...params }), events: chrome.events }
+}
+
+describe('XPath and text targets keep the selected element', () => {
+  it('clicks the selected row when nothing changes', async () => {
+    const page = fakePage()
+    const worker = await workerFor(page)
+    const result = await worker.run('page.click', { text: 'Download 2' })
+    assert.equal(result.clicked, true)
+    assert.equal(result.index, 0)
+    assert.deepEqual([result.x, result.y], [200, 130])
+    assert.deepEqual(worker.events, ['mouseMoved', 'mousePressed', 'mouseReleased'])
+  })
+
+  it('refuses to press a row redrawn into the same position after the pointer moved', async () => {
+    const page = fakePage()
+    let redrawn
+    const worker = await workerFor(page, {
+      onMouse(event) {
+        if (event.type === 'mouseMoved' && redrawn === undefined) redrawn = page.redraw(page.rows()[1])
+      },
+    })
+    await assert.rejects(worker.run('page.click', { text: 'Download 2' }), /Stale target: .*no longer in the document/u)
+    assert.ok(redrawn, 'the row was redrawn')
+    assert.equal(page.document.elementFromPoint(200, 130), redrawn, 'the replacement sits at the click point')
+    assert.deepEqual(worker.events, ['mouseMoved'], 'no press reached the replacement')
+  })
+
+  it('reports a stale target when the selected node is removed before it is measured', async () => {
+    const page = fakePage()
+    const worker = await workerFor(page)
+    // Remove the chosen row right after the page search returns its candidates.
+    const search = page.document.querySelectorAll
+    page.document.querySelectorAll = selector => {
+      const found = search(selector)
+      if (selector === '*') queueMicrotask(() => page.redraw(page.rows()[1]))
+      return found
+    }
+    await assert.rejects(worker.run('page.click', { text: 'Download 2' }), /Stale target: .*no longer in the document/u)
+    assert.deepEqual(worker.events, [])
+  })
+
+  it('refuses to press when a new row is inserted over the selected one, which stays in the document', async () => {
+    const page = fakePage()
+    const worker = await workerFor(page, { onCursor: () => page.addRow('Download 2', 110) })
+    await assert.rejects(worker.run('page.click', { text: 'Download 2' }), /Stale target: .*another element is now at its click point/u)
+    assert.deepEqual(worker.events, ['mouseMoved'])
+  })
+
+  it('refuses to hover a row redrawn while the cursor travelled to it', async () => {
+    const page = fakePage()
+    const worker = await workerFor(page, { onCursor: () => page.redraw(page.rows()[2]) })
+    await assert.rejects(worker.run('page.mouseMove', { text: 'Download 3' }), /Stale target: .*no longer in the document/u)
+    assert.deepEqual(worker.events, [], 'the replacement received no pointer event')
+  })
+
+  it('scrolls to the selected node and reports its fresh position', async () => {
+    const page = fakePage()
+    const worker = await workerFor(page)
+    const result = await worker.run('page.scroll', { xpath: '//button', index: 2 })
+    assert.equal(result.scrolled, true)
+    assert.deepEqual([result.x, result.y], [200, 190])
+    assert.equal(result.index, 2)
+  })
+})
+
+describe('XPath and text scans that hit a limit', () => {
+  it('asks for a narrower target instead of trusting a partial visible list', async () => {
+    const page = fakePage(0)
+    for (let index = 0; index < 205; index++) page.addRow('Item ' + String(index), 10 + index)
+    const worker = await workerFor(page)
+    await assert.rejects(worker.run('page.click', { xpath: '//button', index: 0 }), /matched too many elements to scan.*narrower/u)
+    assert.deepEqual(worker.events, [])
+  })
+
+  it('reports a truncated scan from the ranking module', () => {
+    const candidates = [{ visible: true, xpath: '/html[1]/body[1]/button[1]', bounds: {} }]
+    assert.throws(() => selectElementTarget(candidates, { matchCount: 10_000, truncated: true }),
+      /stopped after 10000 matches.*narrower XPath or text/u)
+    assert.equal(selectElementTarget(candidates, { matchCount: 1 }).index, 0)
+  })
+})
