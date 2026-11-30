@@ -1,5 +1,6 @@
 import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, normalizeDshOrigin } from './origin.js'
 import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } from './poi.js'
+import { SENSITIVE_QUERY_KEY, elideDataUrl, sanitizeEvaluationValue } from './evaluation-sanitize.js'
 
 const AUTHORIZE_PATH = '/dsh-browser-extension/authorize'
 const CONNECT_PATH = '/dsh-browser-extension/connect'
@@ -43,6 +44,9 @@ const MAX_SNAPSHOT_CHARS = 30_000
 const MAX_HTML_CHARS = 100_000
 const MAX_SOURCE_CHARS = 100_000
 const MAX_EVALUATION_CHARS = 50_000
+// Evaluation results are sanitized and capped by default; callers may raise or
+// lower the cap up to MAX_EVALUATION_RESULT_CHARS.
+const DEFAULT_EVALUATION_RESULT_CHARS = 20_000
 const MAX_EVALUATION_RESULT_CHARS = 100_000
 const MAX_WORKBOOK_CELLS = 10_000
 const MAX_WORKBOOK_RESULT_CHARS = 1_000_000
@@ -137,6 +141,10 @@ const MAX_FETCH_FILE_BYTES = 10 * 1024 * 1024
 // within this window, and each token is good for one fetch of one URL.
 const FETCH_RETRY_TOKEN_TTL_MS = 5 * 60_000
 const MAX_FETCH_RETRY_TOKENS = 20
+// One canonical key list (evaluation-sanitize.js) drives query and header
+// redaction here too, so a new sensitive key cannot drift between tools.
+const SENSITIVE_QUERY_KEY_PATTERN = new RegExp('(?:' + SENSITIVE_QUERY_KEY + ')', 'iu')
+const SENSITIVE_HEADER_PATTERN = new RegExp('(?:' + SENSITIVE_QUERY_KEY + '|proxy-auth)', 'iu')
 const fetchRetryTokens = new Map()
 
 let activeSession
@@ -1534,7 +1542,7 @@ function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETT
     reload: { method: 'page.reload', required: [], allowed: [] },
     wait: { method: 'page.wait', required: ['durationMs'], allowed: ['durationMs'] },
     wait_for_element: { method: 'page.waitForElement', required: ['selector'], allowed: ['selector', 'state', 'timeoutMs', 'pollIntervalMs'] },
-    evaluate: { method: 'page.evaluate', required: ['expression'], allowed: ['expression', 'timeoutMs'] },
+    evaluate: { method: 'page.evaluate', required: ['expression'], allowed: ['expression', 'timeoutMs', 'maxChars'] },
     snapshot: { method: 'page.snapshot', required: [], allowed: ['maxChars'] },
     get_html: { method: 'page.html', required: [], allowed: ['selector', 'maxChars'] },
     get_source: { method: 'page.source', required: [], allowed: ['maxChars'] },
@@ -1667,6 +1675,10 @@ function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETT
     if (step.action === 'evaluate' && (stepParams.expression.trim() === ''
       || stepParams.expression.length > MAX_EVALUATION_CHARS)) {
       throw new Error('Sequence step ' + String(index + 1) + ' has an invalid JavaScript expression')
+    }
+    if (step.action === 'evaluate' && stepParams.maxChars !== undefined
+      && (stepParams.maxChars < 1 || stepParams.maxChars > MAX_EVALUATION_RESULT_CHARS)) {
+      throw new Error('Sequence evaluate maxChars must be between 1 and ' + String(MAX_EVALUATION_RESULT_CHARS))
     }
     if (step.action === 'snapshot' && stepParams.maxChars !== undefined
       && stepParams.maxChars < 1) throw new Error('Sequence snapshot maxChars must be positive')
@@ -2895,9 +2907,12 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       const timeoutMs = Number.isInteger(params.timeoutMs)
         ? Math.max(1, Math.min(MAX_EVALUATION_TIMEOUT_MS, params.timeoutMs))
         : DEFAULT_EVALUATION_TIMEOUT_MS
+      const maxChars = Number.isInteger(params.maxChars)
+        ? Math.max(1, Math.min(MAX_EVALUATION_RESULT_CHARS, params.maxChars))
+        : DEFAULT_EVALUATION_RESULT_CHARS
       if (params.frameId !== undefined) {
         const frameId = requireFrameId(params.frameId)
-        const payload = await evaluateInFrame(tabId, frameId, params.expression)
+        const payload = await evaluateInFrame(tabId, frameId, params.expression, maxChars)
         return { tabId, frameId, ...payload }
       }
       return withDebugger(tabId, async target => {
@@ -2915,16 +2930,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         }
         const remote = response.result ?? {}
         if (remote.value !== undefined) {
-          const serialized = JSON.stringify(remote.value)
-          if (serialized.length > MAX_EVALUATION_RESULT_CHARS) {
-            return {
-              tabId,
-              type: remote.type ?? 'object',
-              valueText: serialized.slice(0, MAX_EVALUATION_RESULT_CHARS),
-              truncated: true,
-            }
-          }
-          return { tabId, type: remote.type ?? typeof remote.value, value: remote.value }
+          return { tabId, type: remote.type ?? typeof remote.value, ...sanitizeEvaluationValue(remote.value, { maxChars }) }
         }
         if (remote.unserializableValue !== undefined) {
           return { tabId, type: remote.type ?? 'undefined', value: remote.unserializableValue }
@@ -7466,16 +7472,12 @@ function frameWopiContextPayload() {
 }
 
 /** Evaluate one expression inside a specific frame via chrome.scripting (covers cross-origin frames). */
-async function evaluateInFrame(tabId, frameId, expression) {
+async function evaluateInFrame(tabId, frameId, expression, maxChars = DEFAULT_EVALUATION_RESULT_CHARS) {
   const payload = await runInFrame(tabId, frameId, frameEvalPayload, [expression])
   if (!isRecord(payload)) throw new Error('The frame returned no result')
   if (payload.ok !== true) throw new Error(String(payload.error ?? 'Frame evaluation failed'))
   const value = payload.value
-  const serialized = JSON.stringify(value)
-  if (serialized !== undefined && serialized.length > MAX_EVALUATION_RESULT_CHARS) {
-    return { type: typeof value, valueText: serialized.slice(0, MAX_EVALUATION_RESULT_CHARS), truncated: true }
-  }
-  return { type: typeof value, value }
+  return { type: typeof value, ...sanitizeEvaluationValue(value, { maxChars }) }
 }
 
 async function captureNetwork(params, signal) {
@@ -7500,6 +7502,29 @@ async function captureNetwork(params, signal) {
   }
   if (!Number.isSafeInteger(maxRequestBodyChars) || maxRequestBodyChars < 1 || maxRequestBodyChars > MAX_NETWORK_BODY_CHARS) {
     throw new Error('maxRequestBodyChars must be an integer between 1 and ' + String(MAX_NETWORK_BODY_CHARS))
+  }
+  if (params.urlIncludes !== undefined) {
+    if (!Array.isArray(params.urlIncludes) || params.urlIncludes.length < 1 || params.urlIncludes.length > 10) {
+      throw new Error('urlIncludes must contain between 1 and 10 substrings')
+    }
+    for (const item of params.urlIncludes) {
+      if (typeof item !== 'string' || item.length === 0 || item.length > 1_000) {
+        throw new Error('Each urlIncludes entry must be a non-empty string of at most 1000 characters')
+      }
+    }
+  }
+  if (params.resourceTypes !== undefined) {
+    if (!Array.isArray(params.resourceTypes) || params.resourceTypes.length < 1 || params.resourceTypes.length > 20) {
+      throw new Error('resourceTypes must contain between 1 and 20 resource types')
+    }
+    for (const item of params.resourceTypes) {
+      if (typeof item !== 'string' || item.length === 0 || item.length > 100) {
+        throw new Error('Each resourceTypes entry must be a non-empty string of at most 100 characters')
+      }
+    }
+  }
+  if (params.omitHeaders !== undefined && typeof params.omitHeaders !== 'boolean') {
+    throw new Error('omitHeaders must be a boolean')
   }
 
   let sequence
@@ -7696,14 +7721,22 @@ async function captureNetwork(params, signal) {
         }
       }
 
+      const capturedRequests = [...requests.values()].map(({ finished, ...request }) => request)
+      const filtered = filterNetworkRequests(capturedRequests, {
+        urlIncludes: params.urlIncludes,
+        resourceTypes: params.resourceTypes,
+        omitHeaders: params.omitHeaders === true,
+      })
       const result = {
         tabId,
         capturedMs: Date.now() - captureStartedAt,
         sensitiveDataIncluded: includeSensitiveData,
-        requestCount: requests.size,
+        requestCount: filtered.requests.length,
+        totalRequestCount: capturedRequests.length,
         truncated,
-        requests: [...requests.values()].map(({ finished, ...request }) => request),
+        requests: filtered.requests,
       }
+      if (filtered.filteredOut > 0) result.requestsFilteredOut = filtered.filteredOut
       if (cookies !== undefined) {
         result.cookies = cookies
         result.cookieCount = cookieCount
@@ -7715,6 +7748,7 @@ async function captureNetwork(params, signal) {
       }
       if (largeResponseBodiesSkipped > 0) result.responseBodiesSkippedLarge = largeResponseBodiesSkipped
       if (requestBodiesLimited) result.requestBodiesLimited = MAX_NETWORK_RESPONSE_BODIES
+      result.resultChars = JSON.stringify(result).length
       return result
     } finally {
       chrome.debugger.onEvent.removeListener(onEvent)
@@ -7724,15 +7758,17 @@ async function captureNetwork(params, signal) {
 }
 
 function redactNetworkUrl(value, includeSensitiveData = false) {
+  const text = String(value)
+  // A data: URL carries file bytes; always replace it with the same compact
+  // placeholder evaluation results use, even when sensitive data was asked for.
+  if (/^data:/iu.test(text)) return elideDataUrl(text)
   try {
-    const url = new URL(String(value))
+    const url = new URL(text)
     if (includeSensitiveData) return url.href.slice(0, 2_048)
     url.username = ''
     url.password = ''
     for (const key of [...url.searchParams.keys()]) {
-      if (/token|key|secret|password|passwd|auth|session|cookie|csrf|signature|credential|email/i.test(key)) {
-        url.searchParams.set(key, '[REDACTED]')
-      }
+      if (SENSITIVE_QUERY_KEY_PATTERN.test(key)) url.searchParams.set(key, '[REDACTED]')
     }
     if (url.hash) url.hash = '#[REDACTED]'
     return url.href.slice(0, 2_048)
@@ -7745,24 +7781,66 @@ function redactNetworkHeaders(headers, includeSensitiveData = false, baseUrl = u
   if (!isRecord(headers)) return {}
   return Object.fromEntries(Object.entries(headers).slice(0, 100).map(([name, value]) => {
     const normalizedName = String(name).toLowerCase()
+    const text = String(value)
     let safeValue
-    if (includeSensitiveData) safeValue = String(value).slice(0, 1_000)
+    if (/^data:/iu.test(text)) safeValue = redactNetworkUrl(text)
+    else if (includeSensitiveData) safeValue = text.slice(0, 1_000)
     else if (normalizedName === ':path') safeValue = redactNetworkPath(value, baseUrl)
-    else if (/authorization|cookie|token|secret|password|credential|api[-_]?key|session|csrf|signature|proxy-auth/i.test(normalizedName)) {
+    else if (SENSITIVE_HEADER_PATTERN.test(normalizedName)) {
       safeValue = '[REDACTED]'
-    } else safeValue = String(value).slice(0, 1_000)
+    } else safeValue = text.slice(0, 1_000)
     return [String(name).slice(0, 200), safeValue]
   }))
 }
 
 function redactNetworkPath(value, baseUrl) {
+  const text = String(value)
+  if (/^data:/iu.test(text)) return redactNetworkUrl(text)
   try {
-    const url = new URL(String(value), baseUrl)
+    const url = new URL(text, baseUrl)
     const safeUrl = new URL(redactNetworkUrl(url.href))
     return (safeUrl.pathname || '/') + safeUrl.search
   } catch {
-    return String(value).slice(0, 1_000)
+    return text.slice(0, 1_000)
   }
+}
+
+/**
+ * Narrow captured records for the caller. A request matches urlIncludes when
+ * its request URL, any redirect URL, or its response URL contains one of the
+ * substrings (case-insensitive). Filters combine, and omitHeaders drops the
+ * header maps without touching cookies or opted-in bodies. Pure so tests can
+ * extract it from this file, which the service worker cannot be imported from.
+ */
+function filterNetworkRequests(requests, options = {}) {
+  const list = Array.isArray(requests) ? requests : []
+  const includes = Array.isArray(options.urlIncludes) ? options.urlIncludes : []
+  const types = Array.isArray(options.resourceTypes) ? options.resourceTypes : []
+  const needles = includes.map(item => String(item).toLowerCase()).filter(item => item !== '')
+  const keep = list.filter(record => {
+    if (types.length > 0 && !types.includes(String(record?.resourceType ?? ''))) return false
+    if (needles.length === 0) return true
+    const urls = [record?.url, record?.response?.url]
+    if (Array.isArray(record?.redirects)) {
+      for (const redirect of record.redirects) urls.push(redirect?.url)
+    }
+    return urls.some(url => typeof url === 'string' && needles.some(needle => url.toLowerCase().includes(needle)))
+  })
+  const filteredOut = list.length - keep.length
+  if (options.omitHeaders !== true) return { requests: keep, filteredOut }
+  const stripped = keep.map(record => {
+    const copy = { ...record }
+    delete copy.requestHeaders
+    delete copy.pendingResponseExtraHeaders
+    if (copy.response !== null && typeof copy.response === 'object' && !Array.isArray(copy.response)) {
+      const response = { ...copy.response }
+      delete response.headers
+      delete response.extraHeaders
+      copy.response = response
+    }
+    return copy
+  })
+  return { requests: stripped, filteredOut }
 }
 
 function isTextNetworkMime(mimeType) {
