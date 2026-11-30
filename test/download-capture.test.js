@@ -336,8 +336,10 @@ const CAPTURE_FUNCTION_NAMES = [
   'installCaptureDownloadSpy', 'readCaptureDownloadSpy', 'uninstallCaptureDownloadSpy',
   'encodeBase64Bytes', 'base64ByteLength', 'requireCaptureAccept',
   'captureCandidateUrl', 'captureSourceOrigin', 'captureSuggestedFileName', 'networkResponseContentType',
-  'networkResponseDisposition', 'downloadBelongsToTab', 'discardChromeDownload',
-  'closeCaptureDownloadTab', 'recordCaptureDownloadCandidate', 'createCaptureDownloadState',
+  'networkResponseDisposition', 'captureOwnsDownload', 'captureOwnsTab', 'discardChromeDownload',
+  'resumeChromeDownload', 'closeCaptureDownloadTab', 'recordCaptureDownloadCandidate', 'createCaptureDownloadState',
+  'confirmCaptureDownloads', 'confirmCaptureTab', 'claimCaptureDownload', 'settleCaptureDownloads',
+  'holdCaptureDownloads', 'finishCaptureDownload',
   'loadCaptureDownloadResponseBody', 'armCaptureDownloadSources', 'disarmCaptureDownloadSources',
   'collectCaptureDownloadBlobs', 'collectCaptureDownloadBlob', 'collectCaptureDownloadResponse', 'readCaptureDownloadResponseBytes', 'collectCaptureDownloadTabs',
   'collectCaptureDownloadCandidates', 'chooseCapturedDownload',
@@ -357,6 +359,8 @@ const CAPTURE_CONSTANTS = [
   'const MAX_CAPTURE_DOWNLOAD_NETWORK_BYTES = 20 * 1024 * 1024',
   'const MAX_CAPTURE_DOWNLOAD_ALSO = 10',
   'const MAX_FETCH_FILE_BYTES = 10 * 1024 * 1024',
+  'const CAPTURE_DOWNLOAD_CLEANUP_WAIT_MS = 60',
+  'const pendingCaptureCleanups = new Map()',
 ]
 
 function extractCaptureFunction(name) {
@@ -370,7 +374,7 @@ function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClic
   const body = [
     ...CAPTURE_CONSTANTS,
     ...CAPTURE_FUNCTION_NAMES.map(extractCaptureFunction),
-    'return { captureDownload }',
+    'return { captureDownload, finishCaptureDownload }',
   ].join('\n')
   return new Function(
     'chrome', 'withDebugger', 'requireTabId', 'requireClickTarget', 'resolveClickPoint',
@@ -398,7 +402,7 @@ function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClic
 /** A fake chrome namespace plus the scripting and CDP stubs the capture calls. */
 function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https://shop.test/page' } } = {}) {
   const listeners = { downloads: new Set(), tabs: new Set(), tabUpdates: new Set(), debugger: new Set() }
-  const calls = { cancelled: [], erased: [], removedTabs: [], commands: [], responseBodies: [] }
+  const calls = { cancelled: [], erased: [], paused: [], resumed: [], removedTabs: [], commands: [], responseBodies: [] }
   const openedTabs = new Map()
   const environment = {
     calls,
@@ -415,6 +419,8 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
       },
       async cancel(id) { calls.cancelled.push(id) },
       async erase({ id }) { calls.erased.push(id) },
+      async pause(id) { calls.paused.push(id) },
+      async resume(id) { calls.resumed.push(id) },
     },
     tabs: {
       onCreated: {
@@ -467,8 +473,13 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
   environment.tabUpdated = (tabId, changeInfo, tab) => {
     for (const listener of listeners.tabUpdates) listener(tabId, changeInfo, tab)
   }
-  environment.debuggerEvent = (method, params) => {
-    for (const listener of listeners.debugger) listener({ tabId: tab.id }, method, params)
+  environment.debuggerEvent = (method, params, sourceTabId = tab.id) => {
+    for (const listener of listeners.debugger) listener({ tabId: sourceTabId }, method, params)
+  }
+  // The clicked tab's debugger session reports a download it started.
+  environment.tabDownload = item => {
+    environment.debuggerEvent('Page.downloadWillBegin', { url: item.url, suggestedFilename: 'x', guid: 'g' + String(item.id) })
+    environment.download(item)
   }
   environment.responseBody = body => calls.responseBodies.push(body)
   environment.listenerCounts = () => ({
@@ -487,11 +498,11 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
 }
 
 describe('capture download orchestration', () => {
-  it('intercepts and erases a Chrome download, then returns its URL', async () => {
+  it('pauses a download the clicked tab started and erases it only after the save is confirmed', async () => {
     const environment = createCaptureEnvironment({
-      click: env => env.download({
+      click: env => env.tabDownload({
         id: 5,
-        tabId: 7,
+        tabId: -1,
         url: 'https://shop.test/invoices/42.pdf',
         finalUrl: 'https://shop.test/invoices/42.pdf',
         mime: 'application/pdf',
@@ -505,27 +516,93 @@ describe('capture download orchestration', () => {
     assert.equal(result.url, 'https://shop.test/invoices/42.pdf')
     assert.equal(result.sourceOrigin, 'https://shop.test')
     assert.equal(result.navigated, false)
+    assert.equal(typeof result.captureId, 'string')
+    // Paused, not cancelled, until the plugin reports the save.
+    assert.deepEqual(environment.calls.paused, [5])
+    assert.deepEqual(environment.calls.cancelled, [])
+    assert.deepEqual(await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true }), { settled: true, saved: true })
     assert.deepEqual(environment.calls.cancelled, [5])
     assert.deepEqual(environment.calls.erased, [5])
+    assert.deepEqual(environment.calls.resumed, [])
     assert.deepEqual(environment.listenerCounts(), { downloads: 0, tabs: 0, tabUpdates: 0, debugger: 0 })
-    for (const command of ['Network.enable', 'Page.enable', 'Page.disable', 'Network.disable']) {
-      assert.ok(environment.calls.commands.includes(command), command)
-    }
+    assert.ok(environment.calls.commands.includes('Network.disable'))
   })
 
-  it('matches a download to the tab by referrer when Chrome omits tabId', async () => {
+  it('resumes the download instead of erasing it when the workspace save fails', async () => {
     const environment = createCaptureEnvironment({
-      click: env => env.download({
-        id: 6,
-        referrer: 'https://shop.test/page',
-        url: 'https://cdn.test/files/a.pdf',
-        mime: 'application/pdf',
-      }),
+      click: env => env.tabDownload({ id: 15, url: 'https://shop.test/invoices/15.pdf', mime: 'application/pdf' }),
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
-    assert.equal(result.captured, true)
-    assert.equal(result.sourceOrigin, 'https://cdn.test')
-    assert.deepEqual(environment.calls.cancelled, [6])
+    await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: false })
+    assert.deepEqual(environment.calls.resumed, [15])
+    assert.deepEqual(environment.calls.cancelled, [])
+    assert.deepEqual(environment.calls.erased, [])
+  })
+
+  it('resumes the download when the plugin never reports the save', async () => {
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({ id: 16, url: 'https://shop.test/invoices/16.pdf', mime: 'application/pdf' }),
+    })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    await new Promise(resolve => setTimeout(resolve, 120))
+    assert.deepEqual(environment.calls.resumed, [16])
+    assert.deepEqual(environment.calls.erased, [])
+    assert.deepEqual(await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true }), { settled: false })
+    assert.deepEqual(environment.calls.erased, [])
+  })
+
+  it('erases only the saved file and resumes another download the click started', async () => {
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.tabDownload({ id: 17, url: 'https://shop.test/a.pdf', mime: 'application/pdf' })
+        env.tabDownload({ id: 18, url: 'https://shop.test/b.pdf', mime: 'application/pdf' })
+      },
+    })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    assert.equal(result.url, 'https://shop.test/a.pdf')
+    await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true })
+    assert.deepEqual(environment.calls.erased, [17])
+    assert.deepEqual(environment.calls.resumed, [18])
+  })
+
+  it('leaves alone a same-site download another tab started at the same time', async () => {
+    // Two tabs on shop.test download at once. Only the clicked tab's debugger
+    // session reports its own download; the other tab's item shares the
+    // origin and referrer but is never paused, erased, or captured.
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.download({ id: 61, tabId: 8, referrer: 'https://shop.test/page', url: 'https://shop.test/other.pdf', mime: 'application/pdf' })
+        env.debuggerEvent('Page.downloadWillBegin', { url: 'https://shop.test/other.pdf' }, 8)
+        env.tabDownload({ id: 62, referrer: 'https://shop.test/page', url: 'https://shop.test/mine.pdf', mime: 'application/pdf' })
+      },
+    })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    assert.equal(result.url, 'https://shop.test/mine.pdf')
+    assert.deepEqual(environment.calls.paused, [62])
+    await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true })
+    assert.deepEqual(environment.calls.erased, [62])
+  })
+
+  it('confirms a download whose onCreated arrived before the tab reported it', async () => {
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.download({ id: 63, url: 'https://shop.test/late.pdf', mime: 'application/pdf' })
+        env.debuggerEvent('Page.downloadWillBegin', { url: 'https://shop.test/late.pdf' })
+      },
+    })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    assert.equal(result.url, 'https://shop.test/late.pdf')
+    assert.deepEqual(environment.calls.paused, [63])
+  })
+
+  it('ignores a same-site download confirmed by no tab even with a matching referrer', async () => {
+    const environment = createCaptureEnvironment({
+      click: env => env.download({ id: 6, referrer: 'https://shop.test/page', url: 'https://shop.test/files/a.pdf', mime: 'application/pdf' }),
+    })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 200 })
+    assert.equal(result.captured, false)
+    assert.deepEqual(environment.calls.paused, [])
+    assert.deepEqual(environment.calls.cancelled, [])
   })
 
   it('reads a matching response body when the click neither downloads nor opens a tab', async () => {
@@ -656,31 +733,41 @@ describe('capture download orchestration', () => {
     assert.equal(result.url, blobUrl)
   })
 
-  it('attributes a download a popup tab started, and keeps its suggested name', async () => {
+  it('attributes a download a noopener popup started, and keeps its suggested name', async () => {
+    const popupUrl = 'https://shop.test/getDoc?orderId=42&docId=7'
     const environment = createCaptureEnvironment({
       click: env => {
-        // window.open with noopener: no opener and no URL yet, then the popup
-        // document downloads the file itself.
-        env.tabOpened({ id: 9 })
-        env.download({
-          id: 8,
-          tabId: 9,
-          url: 'https://shop.test/getDoc?orderId=42&docId=7',
-          finalUrl: 'https://shop.test/getDoc?orderId=42&docId=7',
-          mime: 'application/pdf',
-          filename: '/home/user/Downloads/tax-invoice.pdf',
-        })
+        // window.open with noopener: the clicked tab reports the popup URL,
+        // the new tab has no opener, then its document downloads the file.
+        env.debuggerEvent('Page.windowOpen', { url: popupUrl })
+        env.tabOpened({ id: 9, pendingUrl: popupUrl }, { id: 9, url: popupUrl })
+        env.download({ id: 8, tabId: 9, url: popupUrl, finalUrl: popupUrl, mime: 'application/pdf', filename: '/home/user/Downloads/tax-invoice.pdf' })
       },
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
     assert.equal(result.captured, true)
     assert.equal(result.source, 'url')
-    assert.equal(result.via, 'window-open')
     assert.equal(result.suggestedFileName, 'tax-invoice.pdf')
     assert.equal(result.sourceOrigin, 'https://shop.test')
-    assert.deepEqual(environment.calls.cancelled, [8])
-    // The unattributed popup tab belongs to the page, not to the capture.
+    assert.deepEqual(environment.calls.paused, [8])
+    // The popup is confirmed as the click's, so it is closed.
+    assert.ok(environment.calls.removedTabs.includes(9))
+  })
+
+  it('never reads or closes an unrelated tab the user opens during the capture', async () => {
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.tabOpened({ id: 51, pendingUrl: 'https://news.test/' }, { id: 51, url: 'https://news.test/' })
+        env.tabUpdated(51, { url: 'https://news.test/article.pdf' }, { id: 51, url: 'https://news.test/article.pdf' })
+        env.tabOpened({ id: 52 }, { id: 52, url: 'https://shop.test/other' })
+        env.download({ id: 53, tabId: 52, url: 'https://shop.test/other.pdf', mime: 'application/pdf' })
+      },
+    })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 200 })
+    assert.equal(result.captured, false)
     assert.deepEqual(environment.calls.removedTabs, [])
+    assert.deepEqual(environment.calls.paused, [])
+    assert.deepEqual(environment.calls.cancelled, [])
   })
 
   it('reads a blob the page created through its download anchor and keeps the anchor name', async () => {
@@ -715,10 +802,12 @@ describe('capture download orchestration', () => {
   })
 
   it('records a popup URL from a tab update before the tab closes', async () => {
+    const popupUrl = 'https://docs.test/getDoc?orderId=7&docId=9'
     const environment = createCaptureEnvironment({
       click: env => {
         env.tabOpened({ id: 31 })
-        env.tabUpdated(31, { url: 'https://docs.test/getDoc?orderId=7&docId=9' }, { id: 31, url: 'https://docs.test/getDoc?orderId=7&docId=9' })
+        env.debuggerEvent('Page.windowOpen', { url: popupUrl })
+        env.tabUpdated(31, { url: popupUrl }, { id: 31, url: popupUrl })
       },
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
@@ -752,7 +841,7 @@ describe('capture download orchestration', () => {
 
   it('leaves a download it cannot fetch (data: URL) to Chrome instead of erasing it', async () => {
     const environment = createCaptureEnvironment({
-      click: env => env.download({
+      click: env => env.tabDownload({
         id: 44, tabId: 7, url: 'data:application/pdf;base64,JVBERi0xLjQK', mime: 'application/pdf',
       }),
     })
@@ -764,7 +853,7 @@ describe('capture download orchestration', () => {
 
   it('leaves a download the accept list rejects to Chrome instead of erasing it', async () => {
     const environment = createCaptureEnvironment({
-      click: env => env.download({
+      click: env => env.tabDownload({
         id: 45, tabId: 7, url: 'https://shop.test/invoices/42.pdf', mime: 'application/pdf',
       }),
     })
@@ -794,5 +883,24 @@ describe('capture download orchestration', () => {
     assert.deepEqual(environment.listenerCounts(), { downloads: 0, tabs: 0, tabUpdates: 0, debugger: 0 })
     assert.equal(environment.spyUninstalled, true)
     assert.ok(environment.calls.commands.includes('Network.disable'))
+  })
+
+  it('keeps the shared Page domain enabled so a later dialog is still reported', async () => {
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({ id: 71, url: 'https://shop.test/x.pdf', mime: 'application/pdf' }),
+    })
+    await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    assert.equal(environment.calls.commands.includes('Page.disable'), false)
+    assert.deepEqual(environment.listenerCounts(), { downloads: 0, tabs: 0, tabUpdates: 0, debugger: 0 })
+  })
+
+  it('resumes a paused download at once when the click selects no file', async () => {
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({ id: 72, url: 'https://shop.test/report.csv', mime: 'text/csv' }),
+    })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', accept: ['.zip'], timeoutMs: 150 })
+    assert.equal(result.captured, false)
+    assert.deepEqual(environment.calls.paused, [])
+    assert.deepEqual(environment.calls.resumed, [])
   })
 })

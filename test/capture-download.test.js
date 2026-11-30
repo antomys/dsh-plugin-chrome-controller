@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { apply } from '../lib/index.js'
-import { call, fakePluginContext, pairAndAnswer } from './helpers/plugin-harness.js'
+import { PAIRING_KEY, call, fakePluginContext, pairAndAnswer } from './helpers/plugin-harness.js'
 
 const TOOL = 'dsh_browser_capture_download'
 
@@ -278,5 +278,63 @@ describe('dsh_browser_capture_download', () => {
     context = fakePluginContext({ root, mode: 'read-only' })
     await apply(context)
     await assert.rejects(tool().execute({ tabId: 7, selector: 'a' }, exec()), /read-only/u)
+  })
+
+  /** Pair a fake extension that answers every polled command through `reply`. */
+  async function pairAndServe(reply) {
+    const pairingCode = (await context.credentials.readRecord(PAIRING_KEY)).key
+    const { pairToken } = await call(context, 'authorize', { pairingCode })
+    const { sessionToken } = await call(context, 'connect', { pairToken })
+    const seen = []
+    let stopped = false
+    const loop = (async () => {
+      while (!stopped) {
+        const { commands } = await call(context, 'poll', { sessionToken })
+        for (const command of commands ?? []) {
+          seen.push(command)
+          await call(context, 'respond', { sessionToken, id: command.id, ok: true, result: reply(command) })
+        }
+      }
+    })()
+    return { seen, stop: async () => { stopped = true; await loop.catch(() => {}) } }
+  }
+
+  const capturedPdf = pdf => ({
+    captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
+    contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
+    url: 'https://shop.test/a.pdf', sourceOrigin: 'https://shop.test', navigated: false, also: [],
+    captureId: 'cap-1',
+  })
+
+  it('reports a confirmed save so the extension can erase the paused download, without exposing the id', async () => {
+    context = fakePluginContext({ root })
+    await apply(context)
+    const pdf = Buffer.from('%PDF-1.7 saved')
+    const server = await pairAndServe(command => command.method === 'page.captureDownload' ? capturedPdf(pdf) : { settled: true })
+    try {
+      const result = await tool().execute({ tabId: 7, selector: 'a' }, exec())
+      assert.equal(result.saved, true)
+      assert.equal(JSON.stringify(result).includes('cap-1'), false)
+      const finish = server.seen.find(command => command.method === 'page.captureDownloadFinish')
+      assert.deepEqual(finish?.params, { captureId: 'cap-1', saved: true })
+    } finally {
+      await server.stop()
+    }
+  })
+
+  it('reports a failed save so the extension resumes the paused download', async () => {
+    context = fakePluginContext({ root })
+    await apply(context)
+    const notPdf = Buffer.from('<html>not a pdf</html>')
+    const server = await pairAndServe(command => command.method === 'page.captureDownload'
+      ? { ...capturedPdf(notPdf), contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.exe"' }
+      : { settled: true })
+    try {
+      await assert.rejects(tool().execute({ tabId: 7, selector: 'a', filename: 'a.pdf' }, exec()))
+      const finish = server.seen.find(command => command.method === 'page.captureDownloadFinish')
+      assert.deepEqual(finish?.params, { captureId: 'cap-1', saved: false })
+    } finally {
+      await server.stop()
+    }
   })
 })
