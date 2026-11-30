@@ -336,10 +336,12 @@ const CAPTURE_FUNCTION_NAMES = [
   'installCaptureDownloadSpy', 'readCaptureDownloadSpy', 'uninstallCaptureDownloadSpy',
   'encodeBase64Bytes', 'base64ByteLength', 'requireCaptureAccept',
   'captureCandidateUrl', 'captureSourceOrigin', 'captureSuggestedFileName', 'networkResponseContentType',
-  'networkResponseDisposition', 'captureOwnsDownload', 'captureOwnsTab', 'discardChromeDownload',
+  'networkResponseDisposition', 'captureOwnsDownload', 'captureOwnsTab', 'takeCaptureClaim', 'addCaptureClaim',
+  'captureClaimKey', 'discardChromeDownload', 'readCaptureCleanups', 'writeCaptureCleanups', 'takeCaptureCleanup',
+  'expireCaptureCleanups',
   'resumeChromeDownload', 'closeCaptureDownloadTab', 'recordCaptureDownloadCandidate', 'createCaptureDownloadState',
   'confirmCaptureDownloads', 'confirmCaptureTab', 'claimCaptureDownload', 'settleCaptureDownloads',
-  'holdCaptureDownloads', 'finishCaptureDownload',
+  'markAmbiguousCaptureDownloads', 'holdCaptureDownloads', 'finishCaptureDownload',
   'loadCaptureDownloadResponseBody', 'armCaptureDownloadSources', 'disarmCaptureDownloadSources',
   'collectCaptureDownloadBlobs', 'collectCaptureDownloadBlob', 'collectCaptureDownloadResponse', 'readCaptureDownloadResponseBytes', 'collectCaptureDownloadTabs',
   'collectCaptureDownloadCandidates', 'chooseCapturedDownload',
@@ -360,7 +362,8 @@ const CAPTURE_CONSTANTS = [
   'const MAX_CAPTURE_DOWNLOAD_ALSO = 10',
   'const MAX_FETCH_FILE_BYTES = 10 * 1024 * 1024',
   'const CAPTURE_DOWNLOAD_CLEANUP_WAIT_MS = 60',
-  'const pendingCaptureCleanups = new Map()',
+  "const CAPTURE_CLEANUP_KEY = 'dsh-capture-download-cleanups'",
+  "const CAPTURE_CLEANUP_ALARM = 'dsh-capture-download-cleanup'",
 ]
 
 function extractCaptureFunction(name) {
@@ -374,7 +377,7 @@ function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClic
   const body = [
     ...CAPTURE_CONSTANTS,
     ...CAPTURE_FUNCTION_NAMES.map(extractCaptureFunction),
-    'return { captureDownload, finishCaptureDownload }',
+    'return { captureDownload, finishCaptureDownload, expireCaptureCleanups }',
   ].join('\n')
   return new Function(
     'chrome', 'withDebugger', 'requireTabId', 'requireClickTarget', 'resolveClickPoint',
@@ -411,7 +414,22 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
     blobPayload: () => undefined,
     spyUninstalled: false,
   }
+  const session = new Map()
+  const alarms = new Map()
+  environment.session = session
+  environment.alarms = alarms
   const chrome = {
+    storage: {
+      session: {
+        async get(key) { return session.has(key) ? { [key]: structuredClone(session.get(key)) } : {} },
+        async set(values) { for (const [key, value] of Object.entries(values)) session.set(key, structuredClone(value)) },
+        async remove(key) { session.delete(key) },
+      },
+    },
+    alarms: {
+      async create(name, info) { alarms.set(name, info) },
+      async clear(name) { return alarms.delete(name) },
+    },
     downloads: {
       onCreated: {
         addListener(listener) { listeners.downloads.add(listener) },
@@ -419,7 +437,10 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
       },
       async cancel(id) { calls.cancelled.push(id) },
       async erase({ id }) { calls.erased.push(id) },
-      async pause(id) { calls.paused.push(id) },
+      async pause(id) {
+        if (environment.pauseFails) throw new Error('Download must be in progress')
+        calls.paused.push(id)
+      },
       async resume(id) { calls.resumed.push(id) },
     },
     tabs: {
@@ -544,8 +565,14 @@ describe('capture download orchestration', () => {
       click: env => env.tabDownload({ id: 16, url: 'https://shop.test/invoices/16.pdf', mime: 'application/pdf' }),
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
-    await new Promise(resolve => setTimeout(resolve, 120))
+    // The deadline is held in session storage with an alarm, so it survives a
+    // service worker restart; the alarm handler resumes overdue downloads.
+    assert.ok(environment.alarms.has('dsh-capture-download-cleanup'))
+    await environment.api.expireCaptureCleanups(Date.now())
+    assert.deepEqual(environment.calls.resumed, [])
+    await environment.api.expireCaptureCleanups(Date.now() + 1_000)
     assert.deepEqual(environment.calls.resumed, [16])
+    assert.equal(environment.alarms.has('dsh-capture-download-cleanup'), false)
     assert.deepEqual(environment.calls.erased, [])
     assert.deepEqual(await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true }), { settled: false })
     assert.deepEqual(environment.calls.erased, [])
@@ -581,6 +608,40 @@ describe('capture download orchestration', () => {
     assert.deepEqual(environment.calls.paused, [62])
     await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true })
     assert.deepEqual(environment.calls.erased, [62])
+  })
+
+  it('never erases either download when another tab downloads the same URL at the same time', async () => {
+    // Both tabs export the same endpoint. The clicked tab reported one
+    // download, so exactly one item is claimed; the other stays untouched.
+    const url = 'https://shop.test/export?format=csv'
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.download({ id: 81, tabId: 8, url, mime: 'text/csv' })
+        env.debuggerEvent('Page.downloadWillBegin', { url }, 8)
+        env.tabDownload({ id: 82, url, mime: 'text/csv' })
+      },
+    })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#export', timeoutMs: 300 })
+    // The file is still captured (its URL is fetched through the clicked tab).
+    assert.equal(result.captured, true)
+    await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true })
+    // Chrome gives no way to tell the two items apart, so neither is erased:
+    // the one briefly paused is resumed and both downloads complete.
+    assert.deepEqual(environment.calls.erased, [])
+    assert.deepEqual(environment.calls.cancelled, [])
+    assert.deepEqual(environment.calls.resumed, environment.calls.paused)
+  })
+
+  it('does not erase a download that finished before it could be paused', async () => {
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({ id: 83, url: 'https://shop.test/tiny.pdf', mime: 'application/pdf' }),
+    })
+    environment.pauseFails = true
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    assert.equal(result.captured, true)
+    assert.equal(result.captureId, undefined)
+    assert.deepEqual(environment.calls.cancelled, [])
+    assert.deepEqual(environment.calls.erased, [])
   })
 
   it('confirms a download whose onCreated arrived before the tab reported it', async () => {
@@ -902,5 +963,70 @@ describe('capture download orchestration', () => {
     assert.equal(result.captured, false)
     assert.deepEqual(environment.calls.paused, [])
     assert.deepEqual(environment.calls.resumed, [])
+  })
+})
+
+// The maintainer's scenario: a confirm() after a capture finishes must still
+// be reported. This runs the real service worker. The fake debugger, like
+// Chrome, emits Page.javascriptDialogOpening only while the Page domain is
+// enabled on the shared attachment.
+describe('capture download and later dialogs', () => {
+  it('still reports a confirm dialog that opens after the capture finished', { timeout: 5_000 }, async () => {
+    const { createContext, runInContext } = await import('node:vm')
+    const { SENSITIVE_QUERY_KEY } = await import('../extension/evaluation-sanitize.js')
+    const { DOMAIN_FILTER_KEY, compileDomainFilter } = await import('../extension/origin.js')
+    const { MAX_TEXT_CHARS, MAX_XPATH_CHARS, normalizeText, selectElementTarget } = await import('../extension/element-target.js')
+    const worker = source.slice(0, source.indexOf('chrome.runtime.onInstalled.addListener'))
+      .replace(/^import\s[\s\S]*?from\s+'[^']+'\r?\n/gmu, '')
+    let pageEnabled = false
+    const debuggerListeners = new Set()
+    const emit = (method, params) => { for (const listener of [...debuggerListeners]) listener({ tabId: 42 }, method, params) }
+    const listenerSet = () => {
+      const set = new Set()
+      return { addListener: l => set.add(l), removeListener: l => set.delete(l), hasListeners: () => set.size > 0 }
+    }
+    const context = createContext({
+      SENSITIVE_QUERY_KEY, MAX_TEXT_CHARS, MAX_XPATH_CHARS, normalizeText, selectElementTarget, matchesAccept, selectDownloadCandidate,
+      DOMAIN_FILTER_KEY, compileDomainFilter, AbortController, AbortSignal, URL, crypto, performance, setTimeout, clearTimeout,
+      chrome: {
+        storage: {
+          onChanged: { addListener() {} },
+          local: { async setAccessLevel() {}, async get() { return {} } },
+          session: { async get() { return {} }, async set() {}, async remove() {} },
+        },
+        alarms: { async create() {}, async clear() {} },
+        tabs: { async get() { return { id: 42, url: 'https://shop.test/' } }, async sendMessage() {}, onCreated: listenerSet(), onUpdated: listenerSet() },
+        downloads: { onCreated: listenerSet() },
+        scripting: { async executeScript() { throw new Error('no injection in this test') } },
+        debugger: {
+          async attach() {},
+          onEvent: { addListener: l => debuggerListeners.add(l), removeListener: l => debuggerListeners.delete(l) },
+          async sendCommand(_target, method, params) {
+            if (method === 'Page.enable') pageEnabled = true
+            if (method === 'Page.disable') pageEnabled = false
+            if (method === 'Runtime.evaluate' && params.expression === 'confirm("Delete?")') {
+              if (pageEnabled) emit('Page.javascriptDialogOpening', { type: 'confirm', url: 'https://shop.test/', message: 'Delete?' })
+              return new Promise(() => {})
+            }
+            if (method === 'Runtime.evaluate') return { result: { value: { width: 800, height: 600 } } }
+            return {}
+          },
+        },
+      },
+    })
+    const [run, onDialog] = runInContext(worker + '\nactiveSession = { origin: "https://dsh.example", sessionToken: "t" }\n'
+      // Attached earlier by another tool, as after a first screenshot.
+      + 'activeDebuggerTargets.set(42, { tabId: 42 })\n'
+      + ';[executeBrowserOperation, onBrowserDialogEvent]', context)
+    debuggerListeners.add(onDialog)
+    // The shared attachment enabled Page when it attached.
+    pageEnabled = true
+    const captured = await run('page.captureDownload', { tabId: 42, x: 10, y: 10, timeoutMs: 50 })
+    assert.equal(captured.captured, false)
+    assert.equal(pageEnabled, true, 'capture left the shared Page domain enabled')
+    const attempt = await run('page.evaluate', { tabId: 42, expression: 'confirm("Delete?")' })
+    assert.equal(typeof attempt.blockedByDialog, 'string')
+    const inspected = await run('page.dialogInspect', { tabId: 42 })
+    assert.equal(inspected.dialog.message, 'Delete?')
   })
 })
