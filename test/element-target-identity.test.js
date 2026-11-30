@@ -224,7 +224,18 @@ describe('XPath and text targets keep the selected element', () => {
     const page = fakePage()
     const worker = await workerFor(page, { onCursor: () => page.addRow('Download 2', 110) })
     await assert.rejects(worker.run('page.click', { text: 'Download 2' }), /Stale target: .*another element is now at its click point/u)
-    assert.deepEqual(worker.events, ['mouseMoved'])
+    // Checked before the real pointer moves: the new row gets no hover either.
+    assert.deepEqual(worker.events, [])
+  })
+
+  it('refuses to press after the page navigated to a new document', async () => {
+    const page = fakePage()
+    const worker = await workerFor(page, {
+      // A navigation replaces the document: every node of the old one is gone.
+      onCursor: () => { for (const row of [...page.rows()]) page.document.connected.delete(row) },
+    })
+    await assert.rejects(worker.run('page.click', { text: 'Download 1' }), /Stale target: .*no longer in the document/u)
+    assert.deepEqual(worker.events, [])
   })
 
   it('refuses to hover a row redrawn while the cursor travelled to it', async () => {
@@ -249,14 +260,19 @@ describe('XPath and text scans that hit a limit', () => {
     const page = fakePage(0)
     for (let index = 0; index < 205; index++) page.addRow('Item ' + String(index), 10 + index)
     const worker = await workerFor(page)
-    await assert.rejects(worker.run('page.click', { xpath: '//button', index: 0 }), /matched too many elements to scan.*narrower/u)
+    await assert.rejects(worker.run('page.click', { xpath: '//button', index: 0 }), /More visible elements match the XPath than can be listed.*narrower XPath/u)
     assert.deepEqual(worker.events, [])
   })
 
-  it('reports a truncated scan from the ranking module', () => {
+  it('explains each kind of truncation from the ranking module', () => {
     const candidates = [{ visible: true, xpath: '/html[1]/body[1]/button[1]', bounds: {} }]
-    assert.throws(() => selectElementTarget(candidates, { matchCount: 10_000, truncated: true }),
-      /stopped after 10000 matches.*narrower XPath or text/u)
+    assert.throws(() => selectElementTarget(candidates, { matchCount: 10_000, truncated: true, truncatedBy: 'matches' }),
+      /stopped after 10000 matches.*narrower XPath/u)
+    // A page too large to scan: a narrower text cannot help, so the error says so.
+    assert.throws(() => selectElementTarget(candidates, { text: 'Pay', matchCount: 1, truncated: true, truncatedBy: 'scan' }),
+      /too many elements to search.*XPath scoped to the part of the page.*CSS selector/u)
+    assert.throws(() => selectElementTarget(candidates, { text: 'Pay', matchCount: 400, truncated: true, truncatedBy: 'candidates' }),
+      /than can be listed.*longer, more specific text or an XPath/u)
     assert.equal(selectElementTarget(candidates, { matchCount: 1 }).index, 0)
   })
 })

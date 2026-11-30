@@ -817,10 +817,15 @@ async function resolveElementTarget(declaration, debuggee) {
       index: declaration.index,
       matchCount: collected.matchCount,
       truncated: collected.truncated === true,
+      truncatedBy: collected.truncatedBy,
     })
     const element = await callRemoteFunction(debuggee, collectionId, READ_TARGET_ELEMENT_FUNCTION,
       [{ value: selected.index }], { objectGroup, returnByValue: false })
     if (typeof element?.objectId !== 'string') throw staleTargetError('it is no longer in the document')
+    // DOM.requestNode needs the document pushed to the DOM agent. Note that
+    // DOM.getDocument invalidates nodeIds handed out earlier: no other
+    // getDocument (querySelectorNode, rootNodeId) may run between this point
+    // and the press, or the held nodeId reads as a stale target.
     await debuggerCommand(debuggee, 'DOM.getDocument', { depth: 0 })
     const { nodeId } = await debuggerCommand(debuggee, 'DOM.requestNode', { objectId: element.objectId })
     if (!Number.isInteger(nodeId) || nodeId === 0) throw staleTargetError('it is no longer in the document')
@@ -835,7 +840,10 @@ async function resolveElementTarget(declaration, debuggee) {
 }
 
 const READ_TARGET_COLLECTION_FUNCTION = `function () {
-  return { error: this.error, candidates: this.candidates, matchCount: this.matchCount, truncated: this.truncated }
+  return {
+    error: this.error, candidates: this.candidates, matchCount: this.matchCount,
+    truncated: this.truncated, truncatedBy: this.truncatedBy,
+  }
 }`
 
 const READ_TARGET_ELEMENT_FUNCTION = `function (position) {
@@ -1009,14 +1017,17 @@ function collectTargetCandidates(query) {
     const inner = element.innerText
     return typeof inner === 'string' && inner !== '' ? inner : (element.textContent ?? '')
   }
-  let scanTruncated = false
+  // Why the list is partial, if it is: 'matches' (match limit reached),
+  // 'scan' (element scan limit reached before the whole page was read), or
+  // 'candidates' (more visible matches than the candidate list keeps).
+  let truncatedBy
   const resolveMatches = () => {
     if (typeof query.xpath === 'string') {
       const result = document.evaluate(query.xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null)
       const matches = []
       for (let index = 0; index < result.snapshotLength; index++) {
         if (matches.length >= MAX_MATCHES) {
-          scanTruncated = true
+          truncatedBy = 'matches'
           break
         }
         const node = result.snapshotItem(index)
@@ -1029,7 +1040,7 @@ function collectTargetCandidates(query) {
     let scanned = 0
     for (const element of document.querySelectorAll('*')) {
       if (matches.length >= MAX_MATCHES || scanned >= MAX_SCANNED) {
-        scanTruncated = true
+        truncatedBy = matches.length >= MAX_MATCHES ? 'matches' : 'scan'
         break
       }
       scanned++
@@ -1067,7 +1078,6 @@ function collectTargetCandidates(query) {
   if (matches === null) return { error: 'The XPath expression is invalid' }
   const visibleEntries = []
   const hiddenEntries = []
-  let visibleTruncated = false
   for (const element of matches) {
     const rect = element.getBoundingClientRect()
     const style = getComputedStyle(element)
@@ -1077,7 +1087,7 @@ function collectTargetCandidates(query) {
     const entry = { element, rect, visible }
     if (visible) {
       if (visibleEntries.length < MAX_CANDIDATES) visibleEntries.push(entry)
-      else visibleTruncated = true
+      else truncatedBy ??= 'candidates'
     } else if (hiddenEntries.length < MAX_CANDIDATES) hiddenEntries.push(entry)
   }
   const visibleElements = visibleEntries.map(entry => entry.element)
@@ -1105,7 +1115,8 @@ function collectTargetCandidates(query) {
     candidates: entries.map(describe),
     elements: entries.map(entry => entry.element),
     matchCount: matches.length,
-    truncated: scanTruncated || visibleTruncated,
+    truncated: truncatedBy !== undefined,
+    ...(truncatedBy === undefined ? {} : { truncatedBy }),
   }
 }
 
@@ -2069,12 +2080,17 @@ function requireClipboardText(value) {
   return value
 }
 
-/** Shared real-pointer click dispatch used by ordinary and saved-point clicks. */
-async function dispatchClickAt(target, tabId, x, y, beforePress) {
+/**
+ * Shared real-pointer click dispatch used by ordinary and saved-point clicks.
+ * beforeMove, when given, runs after the cursor animation and before the real
+ * pointer moves, so a replaced target receives neither hover nor press.
+ */
+async function dispatchClickAt(target, tabId, x, y, beforePress, beforeMove) {
   const signal = activeTabOperations.get(tabId)?.signal
   signal?.throwIfAborted()
   await visualCursorMove(tabId, x, y, true)
   signal?.throwIfAborted()
+  if (beforeMove !== undefined) await beforeMove()
   await debuggerCommand(target, 'Input.dispatchMouseEvent', {
     type: 'mouseMoved', x, y, button: 'none', buttons: 0, modifiers: 0,
   })
@@ -3330,9 +3346,8 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         // cursor animation it is checked again, so a replacement drawn into
         // the same place is never clicked.
         if (animate) {
-          await dispatchClickAt(target, tabId, x, y, nodeId === undefined
-            ? undefined
-            : () => requireTargetStillAtPoint(target, nodeId, x, y))
+          const check = nodeId === undefined ? undefined : () => requireTargetStillAtPoint(target, nodeId, x, y)
+          await dispatchClickAt(target, tabId, x, y, check, check)
         }
         return { tabId, clicked: true, ...elementResult, x, y }
       })
@@ -3496,10 +3511,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         let elementResult = {}
         let nodeId
         if (mode === 'xpath' || mode === 'text') {
-          const resolved = await resolveElementTarget(params, target)
-          nodeId = resolved.nodeId
-          ;({ x, y } = await resolveSelectedNodePoint(target, nodeId))
-          elementResult = resolved.result
+          const point = await resolveTargetPoint(target, params, mode)
+          ;({ nodeId, x, y } = point)
+          elementResult = point.result
         } else if (hasSelector) {
           const point = await resolveElementPoint(target, { selector: params.selector })
           x = point.x

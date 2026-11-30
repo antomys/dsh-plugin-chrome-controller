@@ -43,17 +43,14 @@ export function isInteractive(candidate) {
  * (the value a retry would pass as `index`), or throws an Error whose message
  * lists those candidates.
  */
-export function selectElementTarget(candidates, { text, index, matchCount, truncated = false } = {}) {
+export function selectElementTarget(candidates, { text, index, matchCount, truncated = false, truncatedBy } = {}) {
   if (!Array.isArray(candidates)) throw new Error('No element candidates were collected')
   const visible = candidates.filter(candidate => candidate?.visible === true)
   const ordered = text === undefined ? visible : rankTextCandidates(visible)
   const total = Number.isSafeInteger(matchCount) ? matchCount : candidates.length
   const kind = text === undefined ? 'xpath' : 'text'
   const label = describeTarget(kind, text)
-  if (truncated) {
-    throw new Error('The ' + label + ' matched too many elements to scan (stopped after '
-      + String(total) + ' matches), so a unique target cannot be established. Use a narrower XPath or text.')
-  }
+  if (truncated) throw new Error(truncationMessage(label, kind, total, truncatedBy))
   if (index !== undefined) {
     if (!Number.isSafeInteger(index) || index < 0) throw new Error('index must be a non-negative integer')
     if (index >= ordered.length) {
@@ -71,6 +68,22 @@ export function selectElementTarget(candidates, { text, index, matchCount, trunc
     }
   }
   throw ambiguousError(ordered.length, label, ordered)
+}
+
+/** Why a scan stopped early, and what the caller can do about it. */
+function truncationMessage(label, kind, total, truncatedBy) {
+  const unsure = ', so a unique target cannot be established. '
+  if (truncatedBy === 'scan') {
+    return 'The page has too many elements to search for the ' + label + ' (the scan stopped after '
+      + String(total) + ' match(es))' + unsure
+      + 'Use an XPath scoped to the part of the page that holds the target, or a CSS selector.'
+  }
+  if (truncatedBy === 'candidates') {
+    return 'More visible elements match the ' + label + ' than can be listed' + unsure
+      + (kind === 'text' ? 'Use longer, more specific text or an XPath.' : 'Use a narrower XPath.')
+  }
+  return 'The ' + label + ' matched too many elements to scan (stopped after ' + String(total) + ' matches)'
+    + unsure + (kind === 'text' ? 'Use longer, more specific text or an XPath.' : 'Use a narrower XPath.')
 }
 
 /** Interactive controls first, then innermost text matches; stable otherwise. */
