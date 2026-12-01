@@ -1,6 +1,6 @@
 import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, normalizeDshOrigin } from './origin.js'
 import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } from './poi.js'
-import { MAX_TEXT_CHARS, MAX_XPATH_CHARS, normalizeText, selectElementTarget } from './element-target.js'
+import { normalizeText, selectElementTarget, validateTargetDeclaration } from './element-target.js'
 import { SENSITIVE_QUERY_KEY, elideDataUrl, sanitizeEvaluationValue } from './evaluation-sanitize.js'
 
 const AUTHORIZE_PATH = '/dsh-browser-extension/authorize'
@@ -699,22 +699,9 @@ function requireCssSelector(value, description = 'The CSS selector') {
  * visible text, with an optional index for the text and xpath modes.
  * Returns the mode, or undefined when no element target is declared.
  */
+/** The shared target rule from element-target.js, applied in the worker too. */
 function requireTargetDeclaration(params) {
-  const modes = ['selector', 'xpath', 'text'].filter(key => params[key] !== undefined)
-  if (modes.length > 1) throw new Error('Provide only one of selector, xpath, or text')
-  if (params.xpath !== undefined && (typeof params.xpath !== 'string'
-    || params.xpath.trim() === '' || params.xpath.length > MAX_XPATH_CHARS)) {
-    throw new Error('xpath must be a non-empty XPath expression of at most ' + String(MAX_XPATH_CHARS) + ' characters')
-  }
-  if (params.text !== undefined && (typeof params.text !== 'string'
-    || params.text.trim() === '' || params.text.length > MAX_TEXT_CHARS)) {
-    throw new Error('text must be a non-empty string of at most ' + String(MAX_TEXT_CHARS) + ' characters')
-  }
-  if (params.index !== undefined) {
-    if (!Number.isSafeInteger(params.index) || params.index < 0) throw new Error('index must be a non-negative integer')
-    if (params.xpath === undefined && params.text === undefined) throw new Error('index requires xpath or text')
-  }
-  return modes[0]
+  return validateTargetDeclaration(params)
 }
 
 /** Return the main document's root nodeId. */
@@ -798,16 +785,27 @@ async function resolveElementTarget(declaration, debuggee) {
   const query = text === undefined ? { xpath: declaration.xpath } : { text }
   const objectGroup = 'dsh-target-' + String(++targetObjectGroupSequence)
   try {
-    const evaluated = await debuggerCommand(debuggee, 'Runtime.evaluate', {
-      expression: '(' + collectTargetCandidates.toString() + ')(' + JSON.stringify(query) + ')',
-      objectGroup,
-      returnByValue: false,
-    })
+    const contextId = await targetIsolatedWorld(debuggee)
+    let evaluated
+    try {
+      evaluated = await debuggerCommand(debuggee, 'Runtime.evaluate', {
+        expression: '(' + collectTargetCandidates.toString() + ')(' + JSON.stringify(query) + ')',
+        contextId,
+        objectGroup,
+        returnByValue: false,
+        // The scan has its own wall-clock budget; this bounds a page that
+        // blocks the renderer before the scan can even check it.
+        timeout: TARGET_SCAN_TIMEOUT_MS,
+      })
+    } catch (error) {
+      throw targetGoneError(error) ?? error
+    }
     const collectionId = evaluated?.result?.objectId
     if (evaluated?.exceptionDetails !== undefined || typeof collectionId !== 'string') {
       throw new Error('The page could not be searched for the target')
     }
-    const collected = (await callRemoteFunction(debuggee, collectionId, READ_TARGET_COLLECTION_FUNCTION, [], { objectGroup }))?.value
+    const collected = (await targetCommand(() => callRemoteFunction(debuggee, collectionId,
+      READ_TARGET_COLLECTION_FUNCTION, [], { objectGroup })))?.value
     if (isRecord(collected) && typeof collected.error === 'string') throw new Error(collected.error)
     if (!isRecord(collected) || !Array.isArray(collected.candidates)) {
       throw new Error('Chrome returned no element candidates')
@@ -816,22 +814,27 @@ async function resolveElementTarget(declaration, debuggee) {
       text,
       index: declaration.index,
       matchCount: collected.matchCount,
+      scanned: collected.scanned,
       truncated: collected.truncated === true,
       truncatedBy: collected.truncatedBy,
+      limit: collected.limit,
     })
-    const element = await callRemoteFunction(debuggee, collectionId, READ_TARGET_ELEMENT_FUNCTION,
-      [{ value: selected.index }], { objectGroup, returnByValue: false })
+    const element = await targetCommand(() => callRemoteFunction(debuggee, collectionId, READ_TARGET_ELEMENT_FUNCTION,
+      [{ value: selected.index }], { objectGroup, returnByValue: false }))
     if (typeof element?.objectId !== 'string') throw staleTargetError('it is no longer in the document')
     // DOM.requestNode needs the document pushed to the DOM agent. Note that
     // DOM.getDocument invalidates nodeIds handed out earlier: no other
     // getDocument (querySelectorNode, rootNodeId) may run between this point
     // and the press, or the held nodeId reads as a stale target.
-    await debuggerCommand(debuggee, 'DOM.getDocument', { depth: 0 })
-    const { nodeId } = await debuggerCommand(debuggee, 'DOM.requestNode', { objectId: element.objectId })
+    const { nodeId } = await targetCommand(async () => {
+      await debuggerCommand(debuggee, 'DOM.getDocument', { depth: 0 })
+      return debuggerCommand(debuggee, 'DOM.requestNode', { objectId: element.objectId })
+    })
     if (!Number.isInteger(nodeId) || nodeId === 0) throw staleTargetError('it is no longer in the document')
     return {
       mode,
       nodeId,
+      contextId,
       result: { xpath: selected.xpath, ...(text === undefined ? {} : { text }), index },
     }
   } finally {
@@ -839,10 +842,55 @@ async function resolveElementTarget(declaration, debuggee) {
   }
 }
 
+// How long Chrome lets the injected scan run before it stops it, on top of
+// the scan's own budget. The scan normally stops itself well before this.
+const TARGET_SCAN_TIMEOUT_MS = 5_000
+
+/**
+ * An isolated world on the tab's main frame, where XPath/text targets are
+ * collected and checked. Page scripts cannot patch the DOM methods it calls
+ * (document.evaluate, innerText, getComputedStyle, elementFromPoint), so they
+ * cannot shape the candidate list or make the pre-press hit test pass for an
+ * element that is not there. A world belongs to one document, so a fresh one
+ * is created per resolution.
+ */
+async function targetIsolatedWorld(debuggee) {
+  const tree = await targetCommand(() => debuggerCommand(debuggee, 'Page.getFrameTree'))
+  const frameId = tree?.frameTree?.frame?.id
+  if (typeof frameId !== 'string') throw new Error('The page document is unavailable')
+  const world = await targetCommand(() => debuggerCommand(debuggee, 'Page.createIsolatedWorld', {
+    frameId,
+    worldName: 'dsh-browser-targets',
+  }))
+  if (!Number.isInteger(world?.executionContextId)) throw new Error('The page document is unavailable')
+  return world.executionContextId
+}
+
+/**
+ * Chrome's error text when the document a target was resolved in has gone:
+ * the page navigated, the context was destroyed, or the node was released.
+ */
+const TARGET_GONE_PATTERN = /Cannot find context with specified id|Execution context was destroyed|No node with given id found|Could not find node with given id|Could not find object with given id|Cannot find default execution context|Node with given id does not belong to the document|Inspected target navigated or closed/iu
+
+/** Map a "document or node is gone" CDP error to the stale-target error. */
+function targetGoneError(error) {
+  const message = String(error instanceof Error ? error.message : error ?? '')
+  return TARGET_GONE_PATTERN.test(message) ? staleTargetError('the page changed while the target was being resolved') : undefined
+}
+
+/** Run one CDP step of target resolution, reporting a vanished document as a stale target. */
+async function targetCommand(step) {
+  try {
+    return await step()
+  } catch (error) {
+    throw targetGoneError(error) ?? error
+  }
+}
+
 const READ_TARGET_COLLECTION_FUNCTION = `function () {
   return {
     error: this.error, candidates: this.candidates, matchCount: this.matchCount,
-    truncated: this.truncated, truncatedBy: this.truncatedBy,
+    truncated: this.truncated, truncatedBy: this.truncatedBy, scanned: this.scanned, limit: this.limit,
   }
 }`
 
@@ -863,7 +911,8 @@ async function resolveTargetPoint(target, params, mode, options = {}) {
   const resolved = await resolveElementTarget(params, target)
   return {
     nodeId: resolved.nodeId,
-    ...await resolveSelectedNodePoint(target, resolved.nodeId, options),
+    contextId: resolved.contextId,
+    ...await resolveSelectedNodePoint(target, resolved.nodeId, { ...options, contextId: resolved.contextId }),
     result: resolved.result,
   }
 }
@@ -877,7 +926,10 @@ async function resolveSelectedNodePoint(target, nodeId, options = {}) {
   try {
     return await resolveNodeClickPoint(target, nodeId, options)
   } catch (error) {
-    const connected = await callNodeFunction(target, nodeId, 'function () { return this.isConnected && this.ownerDocument === document }')
+    const gone = targetGoneError(error)
+    if (gone !== undefined) throw gone
+    const connected = await callNodeFunction(target, nodeId,
+      'function () { return this.isConnected && this.ownerDocument === document }', [], options.contextId)
       .catch(() => false)
     if (connected !== true) throw staleTargetError('it is no longer in the document')
     throw error
@@ -895,10 +947,10 @@ function staleTargetError(reason) {
  * would hit at (x, y). Throws a stale-target error otherwise, so a replacement
  * element drawn into the same place never receives the action.
  */
-async function requireTargetStillAtPoint(target, nodeId, x, y) {
+async function requireTargetStillAtPoint(target, nodeId, x, y, contextId) {
   let state
   try {
-    state = await callNodeFunction(target, nodeId, TARGET_STILL_AT_POINT_FUNCTION, [x, y])
+    state = await callNodeFunction(target, nodeId, TARGET_STILL_AT_POINT_FUNCTION, [x, y], contextId)
   } catch {
     throw staleTargetError('it is no longer in the document')
   }
@@ -929,12 +981,29 @@ async function querySelectorObjectId(target, selector) {
   return objectId
 }
 
-async function callNodeFunction(target, nodeId, functionDeclaration, args = []) {
-  const resolved = await debuggerCommand(target, 'DOM.resolveNode', { nodeId })
-  const objectId = resolved.object?.objectId
-  if (typeof objectId !== 'string') throw new Error('The selected element cannot be controlled')
-  const result = await callRemoteFunction(target, objectId, functionDeclaration, args.map(value => ({ value })))
-  return result?.value
+let nodeObjectGroupSequence = 0
+
+/**
+ * Call a function on one DOM node. The wrapper Chrome creates for the node is
+ * released afterwards, so repeated scroll, measure, and hit-test calls do not
+ * pile up for the life of the debugger session. contextId, when given, runs the
+ * function in that world (the isolated world XPath/text targets use).
+ */
+async function callNodeFunction(target, nodeId, functionDeclaration, args = [], contextId) {
+  const objectGroup = 'dsh-node-' + String(++nodeObjectGroupSequence)
+  try {
+    const resolved = await debuggerCommand(target, 'DOM.resolveNode', {
+      nodeId,
+      objectGroup,
+      ...(contextId === undefined ? {} : { executionContextId: contextId }),
+    })
+    const objectId = resolved.object?.objectId
+    if (typeof objectId !== 'string') throw new Error('The selected element cannot be controlled')
+    const result = await callRemoteFunction(target, objectId, functionDeclaration, args.map(value => ({ value })))
+    return result?.value
+  } finally {
+    await debuggerCommand(target, 'Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
+  }
 }
 
 async function callRemoteFunction(target, objectId, functionDeclaration, args, options = {}) {
@@ -1045,28 +1114,25 @@ function collectTargetCandidates(query) {
   let truncatedBy
   const startedAt = Date.now()
   const outOfBudget = () => Date.now() - startedAt > SCAN_BUDGET_MS
-  const stopReason = (matchCount, scanned, found) => {
-    if (matchCount >= MAX_MATCHES) return 'matches'
-    if (scanned >= MAX_SCANNED) return 'scan'
-    if (found >= MAX_CANDIDATES) return 'candidates'
-    if (outOfBudget()) return 'budget'
-    return undefined
-  }
   const visibleEntries = []
   const hiddenEntries = []
   let matchCount = 0
   let scanned = 0
-  let matches
+  // Nodes are read one at a time, never all up front, so a stop also bounds
+  // the work done before it.
+  let total
+  let nodeAt
   try {
     if (typeof query.xpath === 'string') {
       const result = document.evaluate(query.xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null)
-      matches = []
-      for (let index = 0; index < result.snapshotLength; index++) {
-        const node = result.snapshotItem(index)
-        if (node instanceof Element) matches.push(node)
-      }
+      total = result.snapshotLength
+      nodeAt = index => result.snapshotItem(index)
     } else {
-      matches = Array.from(document.querySelectorAll('*'))
+      // A static list: collecting it does no layout work, and each element is
+      // only measured when the loop below reaches it.
+      const all = document.querySelectorAll('*')
+      total = all.length
+      nodeAt = index => all[index]
     }
   } catch {
     return { error: typeof query.xpath === 'string' ? 'The XPath expression is invalid' : 'The page could not be searched' }
@@ -1075,32 +1141,30 @@ function collectTargetCandidates(query) {
   // A needle without whitespace can only match within one run of characters,
   // and innerText merely adds separators, so textContent is a safe fast filter.
   const fastFilter = needle !== undefined && !/\s/u.test(needle)
-  for (const element of matches) {
+  for (let position = 0; position < total; position++) {
+    const node = nodeAt(position)
+    // A text or attribute node from the XPath is skipped before any limit is
+    // checked, so it can never make a complete list look truncated.
+    if (!(node instanceof Element)) continue
+    if (scanned >= MAX_SCANNED) { truncatedBy = 'scan'; break }
+    if (outOfBudget()) { truncatedBy = 'budget'; break }
     scanned++
-    const why = stopReason(matchCount, scanned - 1, visibleEntries.length)
-    if (why !== undefined) {
-      truncatedBy = why
-      break
-    }
     if (needle !== undefined) {
-      if (fastFilter && !collapse(element.textContent ?? '').toLowerCase().includes(needle)) continue
+      if (fastFilter && !collapse(node.textContent ?? '').toLowerCase().includes(needle)) continue
       // A hidden wrapper's textContent still contains the text, so the rendered
       // text decides the match.
-      if (!collapse(renderedText(element)).toLowerCase().includes(needle)) continue
+      if (!collapse(renderedText(node)).toLowerCase().includes(needle)) continue
     }
+    if (matchCount >= MAX_MATCHES) { truncatedBy = 'matches'; break }
     matchCount++
-    const measured = isVisible(element)
+    const measured = isVisible(node)
     if (measured.visible) {
-      if (visibleEntries.length < MAX_CANDIDATES) visibleEntries.push({ element, rect: measured.rect, visible: true })
-      else {
-        truncatedBy = 'candidates'
-        break
-      }
+      if (visibleEntries.length >= MAX_CANDIDATES) { truncatedBy = 'candidates'; break }
+      visibleEntries.push({ element: node, rect: measured.rect, visible: true })
     } else if (hiddenEntries.length < MAX_CANDIDATES) {
-      hiddenEntries.push({ element, rect: measured.rect, visible: false })
+      hiddenEntries.push({ element: node, rect: measured.rect, visible: false })
     }
   }
-  if (truncatedBy === undefined && outOfBudget()) truncatedBy = 'budget'
   const absoluteXpath = element => {
     const parts = []
     for (let node = element; node !== null && node.nodeType === Node.ELEMENT_NODE; node = node.parentNode) {
@@ -1146,18 +1210,19 @@ function collectTargetCandidates(query) {
     candidates: entries.map(describe),
     elements: entries.map(entry => entry.element),
     matchCount,
+    scanned,
     truncated: truncatedBy !== undefined,
-    ...(truncatedBy === undefined ? {} : { truncatedBy }),
+    ...(truncatedBy === undefined ? {} : { truncatedBy, limit: { scan: MAX_SCANNED, matches: MAX_MATCHES, candidates: MAX_CANDIDATES, budget: SCAN_BUDGET_MS }[truncatedBy] }),
   }
 }
 
 /** Resolve the current visible click point of a particular DOM node. */
-async function resolveNodeClickPoint(target, nodeId, { allowDisabled = false } = {}) {
-  const scrollInfo = await callNodeFunction(target, nodeId, SCROLL_TO_VIEW_FUNCTION)
+async function resolveNodeClickPoint(target, nodeId, { allowDisabled = false, contextId } = {}) {
+  const scrollInfo = await callNodeFunction(target, nodeId, SCROLL_TO_VIEW_FUNCTION, [], contextId)
   if (!isRecord(scrollInfo) || scrollInfo.visible !== true) {
     throw new Error('The selected element could not be brought into the viewport')
   }
-  const info = await callNodeFunction(target, nodeId, CLICK_INFO_FUNCTION)
+  const info = await callNodeFunction(target, nodeId, CLICK_INFO_FUNCTION, [], contextId)
   if (!isRecord(info)) throw new Error('The selected element could not be inspected')
   if (info.disabled === true && !allowDisabled) throw new Error('The selected element is disabled')
   if (info.pointerEvents === 'none') throw new Error('The selected element does not receive pointer events')
@@ -1173,7 +1238,7 @@ async function resolveNodeClickPoint(target, nodeId, { allowDisabled = false } =
   if (x < 0 || y < 0 || x >= viewportWidth || y >= viewportHeight) {
     throw new Error('The selected element is outside the viewport after scrolling')
   }
-  const hitTarget = await callNodeFunction(target, nodeId, CLICK_HIT_TEST_FUNCTION, [x, y])
+  const hitTarget = await callNodeFunction(target, nodeId, CLICK_HIT_TEST_FUNCTION, [x, y], contextId)
   if (hitTarget !== true) throw new Error('The selected element is covered at its click point')
   debuggerTargetsNeedingFreshCoordinates.delete(target)
   return { x, y }
@@ -3290,7 +3355,8 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       if (mode === 'xpath' || mode === 'text') {
         return withDebugger(tabId, async target => {
           const resolved = await resolveElementTarget(params, target)
-          const info = await callNodeFunction(target, resolved.nodeId, SCROLL_TO_VIEW_FUNCTION)
+          const info = await targetCommand(() => callNodeFunction(target, resolved.nodeId, SCROLL_TO_VIEW_FUNCTION,
+            [], resolved.contextId))
           if (!isRecord(info) || info.visible !== true) {
             throw new Error('The selected element could not be brought into the viewport')
           }
@@ -3360,9 +3426,10 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         let y = params.y
         let elementResult = {}
         let nodeId
+        let contextId
         if (hasElement) {
           const point = await resolveTargetPoint(target, params, mode)
-          ;({ nodeId, x, y } = point)
+          ;({ nodeId, contextId, x, y } = point)
           elementResult = point.result
         } else {
           if (debuggerTargetsNeedingFreshCoordinates.has(target)) {
@@ -3377,7 +3444,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         // cursor animation it is checked again, so a replacement drawn into
         // the same place is never clicked.
         if (animate) {
-          const check = nodeId === undefined ? undefined : () => requireTargetStillAtPoint(target, nodeId, x, y)
+          const check = nodeId === undefined ? undefined : () => requireTargetStillAtPoint(target, nodeId, x, y, contextId)
           await dispatchClickAt(target, tabId, x, y, check, check)
         }
         return { tabId, clicked: true, ...elementResult, x, y }
@@ -3541,11 +3608,12 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         let y = params.y
         let elementResult = {}
         let nodeId
+        let contextId
         if (mode === 'xpath' || mode === 'text') {
           // Same reachability checks as click (pointer events, viewport, hit
           // test); a disabled control can still be hovered for its tooltip.
           const point = await resolveTargetPoint(target, params, mode, { allowDisabled: true })
-          ;({ nodeId, x, y } = point)
+          ;({ nodeId, contextId, x, y } = point)
           elementResult = point.result
         } else if (hasSelector) {
           const point = await resolveElementPoint(target, { selector: params.selector })
@@ -3560,7 +3628,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           throw new Error('Mouse coordinates are outside the viewport. Scroll the target into view and use current viewport coordinates.')
         }
         if (animate) await visualCursorMove(tabId, x, y, true)
-        if (nodeId !== undefined) await requireTargetStillAtPoint(target, nodeId, x, y)
+        if (nodeId !== undefined) await requireTargetStillAtPoint(target, nodeId, x, y, contextId)
         await debuggerCommand(target, 'Input.dispatchMouseEvent', {
           type: 'mouseMoved', x, y, button: 'none', buttons: 0, modifiers: 0,
         })

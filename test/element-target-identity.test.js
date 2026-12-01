@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { describe, it } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
-import { MAX_TEXT_CHARS, MAX_XPATH_CHARS, normalizeText, selectElementTarget } from '../extension/element-target.js'
+import { normalizeText, selectElementTarget, validateTargetDeclaration } from '../extension/element-target.js'
 import { SENSITIVE_QUERY_KEY } from '../extension/evaluation-sanitize.js'
 import { DOMAIN_FILTER_KEY, compileDomainFilter } from '../extension/origin.js'
 
@@ -111,7 +111,7 @@ function fakePage(rowCount = 3) {
   }
 }
 
-function fakeChrome(page, { onMouse, onCursor, clockSkewMs = 0 } = {}) {
+function fakeChrome(page, { onMouse, onCursor, onCommand, clockSkewMs = 0 } = {}) {
   // A clock that jumps on every read, to exercise the injected scan budget.
   const RealDate = Date
   class SkewedDate extends RealDate {
@@ -122,15 +122,17 @@ function fakeChrome(page, { onMouse, onCursor, clockSkewMs = 0 } = {}) {
   const objects = new Map()
   const nodes = new Map()
   let nextId = 1
-  const remember = value => {
+  const objectWorlds = new Map()
+  const remember = (value, contextId) => {
     if (value === null || value === undefined || (typeof value !== 'object' && typeof value !== 'function')) {
       return { value }
     }
     const objectId = 'obj-' + String(nextId++)
     objects.set(objectId, value)
+    if (contextId !== undefined) objectWorlds.set(objectId, contextId)
     return { objectId }
   }
-  const pageContext = createContext({
+  const worldGlobals = () => ({
     // The injected scan reads Date.now(), so the fake clock must live here.
     Date: SkewedDate,
     document: page.document,
@@ -142,17 +144,37 @@ function fakeChrome(page, { onMouse, onCursor, clockSkewMs = 0 } = {}) {
     Node: { ELEMENT_NODE: 1 },
     ShadowRoot: class {},
   })
+  // The page's main world, whose globals page scripts can patch, and the
+  // isolated worlds the extension creates, which share the DOM but not the
+  // globals. Contexts are kept per id, like Chrome's execution contexts.
+  const pageContext = createContext(worldGlobals())
+  const worlds = new Map([[1, pageContext]])
+  const calls = []
+  const contextFor = id => {
+    if (id === undefined) return pageContext
+    const world = worlds.get(id)
+    if (world === undefined) throw new Error('Cannot find context with specified id')
+    return world
+  }
   const debuggerApi = {
     async sendCommand(_target, method, params) {
+      calls.push({ method, params })
+      onCommand?.(method, params)
       switch (method) {
+        case 'Page.getFrameTree': return { frameTree: { frame: { id: 'main-frame' } } }
+        case 'Page.createIsolatedWorld': {
+          const id = 100 + worlds.size
+          worlds.set(id, createContext(worldGlobals()))
+          return { executionContextId: id }
+        }
         case 'Runtime.evaluate': {
-          const value = runInContext(params.expression, pageContext)
-          return { result: params.returnByValue === false ? remember(value) : { value } }
+          const value = runInContext(params.expression, contextFor(params.contextId))
+          return { result: params.returnByValue === false ? remember(value, params.contextId) : { value } }
         }
         case 'Runtime.callFunctionOn': {
           const self = objects.get(params.objectId)
           if (self === undefined) throw new Error('Could not find object with given id')
-          const fn = runInContext('(' + params.functionDeclaration + ')', pageContext)
+          const fn = runInContext('(' + params.functionDeclaration + ')', contextFor(objectWorlds.get(params.objectId)))
           const value = fn.apply(self, (params.arguments ?? []).map(arg => arg.value))
           if (params.returnByValue === false) return { result: remember(value) }
           return { result: { value: JSON.parse(JSON.stringify(value ?? null)) } }
@@ -167,7 +189,8 @@ function fakeChrome(page, { onMouse, onCursor, clockSkewMs = 0 } = {}) {
         case 'DOM.resolveNode': {
           const node = nodes.get(params.nodeId)
           if (node === undefined) throw new Error('No node with given id found')
-          return { object: remember(node) }
+          if (params.executionContextId !== undefined) contextFor(params.executionContextId)
+          return { object: remember(node, params.executionContextId) }
         }
         case 'DOM.getBoxModel': {
           const r = nodes.get(params.nodeId).getBoundingClientRect()
@@ -181,13 +204,13 @@ function fakeChrome(page, { onMouse, onCursor, clockSkewMs = 0 } = {}) {
       }
     },
   }
-  return { debuggerApi, events, onCursor }
+  return { debuggerApi, events, onCursor, calls, pageContext, worlds }
 }
 
 async function workerFor(page, options = {}) {
   const chrome = fakeChrome(page, options)
   const context = createContext({
-    SENSITIVE_QUERY_KEY, MAX_TEXT_CHARS, MAX_XPATH_CHARS, normalizeText, selectElementTarget,
+    SENSITIVE_QUERY_KEY, normalizeText, selectElementTarget, validateTargetDeclaration,
     AbortController, AbortSignal, URL, performance, setTimeout, clearTimeout, DOMAIN_FILTER_KEY, compileDomainFilter,
     Date: options.clockSkewMs ? class extends Date { static now() { return base + (skew += options.clockSkewMs) } } : Date,
     chrome: {
@@ -201,7 +224,12 @@ async function workerFor(page, options = {}) {
   })
   const run = runInContext(await browserWorkerSource()
     + '\nactiveDebuggerTargets.set(42, { tabId: 42 })\n;executeBrowserOperationNow', context)
-  return { run: (method, params) => run(method, { tabId: 42, ...params }), events: chrome.events }
+  return {
+    run: (method, params) => run(method, { tabId: 42, ...params }),
+    events: chrome.events,
+    calls: chrome.calls,
+    pageContext: chrome.pageContext,
+  }
 }
 
 describe('XPath and text targets keep the selected element', () => {
@@ -261,6 +289,56 @@ describe('XPath and text targets keep the selected element', () => {
     assert.deepEqual(worker.events, [])
   })
 
+  it('resolves and checks the target in an isolated world, so page scripts cannot steer it', async () => {
+    const page = fakePage()
+    const worker = await workerFor(page)
+    // A hostile page patches the globals of its own world: its getComputedStyle
+    // reports every row as hidden. An isolated world has its own globals, so
+    // the scan still sees the real rows. (In Chrome the JS wrappers of DOM
+    // objects are per world too; this fake shares the DOM objects themselves,
+    // so it only models the globals.)
+    runInContext(`
+      getComputedStyle = () => ({ display: 'none', visibility: 'hidden', opacity: '0', pointerEvents: 'none' })
+    `, worker.pageContext)
+    const result = await worker.run('page.click', { text: 'Download 2' })
+    assert.equal(result.clicked, true)
+    // Every evaluation and node call ran with an isolated-world context id.
+    const scan = worker.calls.find(call => call.method === 'Runtime.evaluate' && /collectTargetCandidates|function collect/.test(call.params.expression))
+      ?? worker.calls.find(call => call.method === 'Runtime.evaluate')
+    assert.ok(Number.isInteger(scan.params.contextId), 'the scan runs in an isolated world')
+    assert.ok(Number.isInteger(scan.params.timeout), 'the scan has a Chrome-side timeout')
+    const resolves = worker.calls.filter(call => call.method === 'DOM.resolveNode')
+    assert.ok(resolves.length > 0)
+    assert.ok(resolves.every(call => Number.isInteger(call.params.executionContextId)), 'node calls use the same world')
+  })
+
+  it('reports a stale target, not a raw CDP error, when the page navigates mid-resolution', async () => {
+    for (const failing of ['DOM.requestNode', 'DOM.getDocument', 'Runtime.callFunctionOn']) {
+      const page = fakePage()
+      let armed = true
+      const worker = await workerFor(page, {
+        onCommand(method) {
+          if (armed && method === failing) {
+            armed = false
+            throw new Error(method === 'Runtime.callFunctionOn' ? 'Cannot find context with specified id' : 'No node with given id found')
+          }
+        },
+      })
+      await assert.rejects(worker.run('page.click', { text: 'Download 2' }), /Stale target: .*page changed while the target was being resolved/u, failing)
+      assert.deepEqual(worker.events, [], failing)
+    }
+  })
+
+  it('releases the wrapper of every node it inspects', async () => {
+    const page = fakePage()
+    const worker = await workerFor(page)
+    await worker.run('page.click', { text: 'Download 2' })
+    const groups = worker.calls.filter(call => call.method === 'DOM.resolveNode').map(call => call.params.objectGroup)
+    assert.ok(groups.length > 0 && groups.every(group => typeof group === 'string'))
+    const released = new Set(worker.calls.filter(call => call.method === 'Runtime.releaseObjectGroup').map(call => call.params.objectGroup))
+    assert.ok(groups.every(group => released.has(group)), 'every node group is released')
+  })
+
   it('refuses to hover a row redrawn while the cursor travelled to it', async () => {
     const page = fakePage()
     const worker = await workerFor(page, { onCursor: () => page.redraw(page.rows()[2]) })
@@ -307,7 +385,7 @@ describe('XPath and text scans that hit a limit', () => {
     const page = fakePage()
     const worker = await workerFor(page, { clockSkewMs: 5_000 })
     await assert.rejects(worker.run('page.click', { text: 'Download 1' }),
-      /ran out of time.*scoped to the part of the page.*CSS selector/u)
+      /reached its time limit \(750 ms\) after checking \d+ element\(s\).*scoped to the part of the page.*CSS selector/u)
     assert.deepEqual(worker.events, [])
   })
 
@@ -315,19 +393,35 @@ describe('XPath and text scans that hit a limit', () => {
     const page = fakePage(0)
     for (let index = 0; index < 205; index++) page.addRow('Item ' + String(index), 10 + index)
     const worker = await workerFor(page)
-    await assert.rejects(worker.run('page.click', { xpath: '//button', index: 0 }), /More visible elements match the XPath than can be listed.*narrower XPath/u)
+    await assert.rejects(worker.run('page.click', { xpath: '//button', index: 0 }), /reached the visible-candidate limit \(200\) after checking 201 element\(s\) and finding 201 match\(es\).*narrower XPath/u)
     assert.deepEqual(worker.events, [])
+  })
+
+  it('does not report a complete XPath list as truncated because of trailing non-element nodes', async () => {
+    const page = fakePage(3)
+    // The XPath also returns text nodes; they are skipped before any limit.
+    const original = page.document.evaluate
+    page.document.evaluate = (...args) => {
+      const result = original(...args)
+      const items = [...Array.from({ length: result.snapshotLength }, (_, i) => result.snapshotItem(i)), { nodeType: 3 }, { nodeType: 8 }]
+      return { snapshotLength: items.length, snapshotItem: i => items[i] }
+    }
+    const worker = await workerFor(page)
+    const result = await worker.run('page.click', { xpath: '//button', index: 1 })
+    assert.equal(result.clicked, true)
+    assert.equal(result.index, 1)
   })
 
   it('explains each kind of truncation from the ranking module', () => {
     const candidates = [{ visible: true, xpath: '/html[1]/body[1]/button[1]', bounds: {} }]
-    assert.throws(() => selectElementTarget(candidates, { matchCount: 10_000, truncated: true, truncatedBy: 'matches' }),
-      /stopped after 10000 matches.*narrower XPath/u)
-    // A page too large to scan: a narrower text cannot help, so the error says so.
-    assert.throws(() => selectElementTarget(candidates, { text: 'Pay', matchCount: 1, truncated: true, truncatedBy: 'scan' }),
-      /too many elements to search.*XPath scoped to the part of the page.*CSS selector/u)
-    assert.throws(() => selectElementTarget(candidates, { text: 'Pay', matchCount: 400, truncated: true, truncatedBy: 'candidates' }),
-      /than can be listed.*longer, more specific text or an XPath/u)
+    assert.throws(() => selectElementTarget(candidates, { matchCount: 10_000, scanned: 10_000, truncated: true, truncatedBy: 'matches', limit: 10_000 }),
+      /reached the match limit \(10000\) after checking 10000 element\(s\) and finding 10000 match\(es\).*narrower XPath/u)
+    // A page too large to scan: a narrower text cannot help, so the error says
+    // so, and it reports the elements checked separately from the matches.
+    assert.throws(() => selectElementTarget(candidates, { text: 'Pay', matchCount: 1, scanned: 50_000, truncated: true, truncatedBy: 'scan', limit: 50_000 }),
+      /reached the element limit \(50000\) after checking 50000 element\(s\) and finding 1 match\(es\).*XPath scoped to the part of the page.*CSS selector/u)
+    assert.throws(() => selectElementTarget(candidates, { text: 'Pay', matchCount: 400, scanned: 900, truncated: true, truncatedBy: 'candidates', limit: 200 }),
+      /reached the visible-candidate limit \(200\).*longer, more specific text or an XPath/u)
     assert.equal(selectElementTarget(candidates, { matchCount: 1 }).index, 0)
   })
 })

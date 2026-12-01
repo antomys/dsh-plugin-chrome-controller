@@ -12,6 +12,37 @@
 export const MAX_XPATH_CHARS = 2_000
 export const MAX_TEXT_CHARS = 1_000
 
+const ELEMENT_TARGET_KEYS = ['selector', 'xpath', 'text']
+const MAX_SELECTOR_CHARS = 1_000
+
+/**
+ * Validate the element-target part of a declaration (selector, xpath, text,
+ * index) and return its mode, or undefined when none is declared. The one rule
+ * the plugin and the extension worker both apply to click, hover, scroll, and
+ * their sequence steps, so the two sides cannot drift.
+ */
+export function validateTargetDeclaration(args) {
+  const modes = ELEMENT_TARGET_KEYS.filter(key => args?.[key] !== undefined)
+  if (modes.length > 1) throw new Error('Provide only one of selector, xpath, or text')
+  if (args.xpath !== undefined && (typeof args.xpath !== 'string'
+    || args.xpath.trim() === '' || args.xpath.length > MAX_XPATH_CHARS)) {
+    throw new Error('xpath must be a non-empty XPath expression of at most ' + String(MAX_XPATH_CHARS) + ' characters')
+  }
+  if (args.text !== undefined && (typeof args.text !== 'string'
+    || args.text.trim() === '' || args.text.length > MAX_TEXT_CHARS)) {
+    throw new Error('text must be a non-empty string of at most ' + String(MAX_TEXT_CHARS) + ' characters')
+  }
+  if (args.index !== undefined && (!Number.isSafeInteger(args.index) || args.index < 0
+    || (args.xpath === undefined && args.text === undefined))) {
+    throw new Error('index must be a non-negative integer used with xpath or text')
+  }
+  if (modes[0] === 'selector' && (typeof args.selector !== 'string'
+    || args.selector.trim() === '' || args.selector.length > MAX_SELECTOR_CHARS)) {
+    throw new Error('The CSS selector is invalid')
+  }
+  return modes[0]
+}
+
 /** Collapse whitespace and trim, so "Download\n  file" and "Download file" compare equal. */
 export function normalizeText(value) {
   return String(value ?? '').replace(/\s+/gu, ' ').trim()
@@ -43,14 +74,14 @@ export function isInteractive(candidate) {
  * (the value a retry would pass as `index`), or throws an Error whose message
  * lists those candidates.
  */
-export function selectElementTarget(candidates, { text, index, matchCount, truncated = false, truncatedBy } = {}) {
+export function selectElementTarget(candidates, { text, index, matchCount, scanned, truncated = false, truncatedBy, limit } = {}) {
   if (!Array.isArray(candidates)) throw new Error('No element candidates were collected')
   const visible = candidates.filter(candidate => candidate?.visible === true)
   const ordered = text === undefined ? visible : rankTextCandidates(visible)
   const total = Number.isSafeInteger(matchCount) ? matchCount : candidates.length
   const kind = text === undefined ? 'xpath' : 'text'
   const label = describeTarget(kind, text)
-  if (truncated) throw new Error(truncationMessage(label, kind, total, truncatedBy))
+  if (truncated) throw new Error(truncationMessage(label, kind, { truncatedBy, limit, scanned, matchCount: total }))
   if (index !== undefined) {
     if (!Number.isSafeInteger(index) || index < 0) throw new Error('index must be a non-negative integer')
     if (index >= ordered.length) {
@@ -70,25 +101,28 @@ export function selectElementTarget(candidates, { text, index, matchCount, trunc
   throw ambiguousError(ordered.length, label, ordered)
 }
 
-/** Why a scan stopped early, and what the caller can do about it. */
-function truncationMessage(label, kind, total, truncatedBy) {
+/**
+ * Why a scan stopped early, and what the caller can do about it. The message
+ * names the limit that was reached and, separately, the work done before it.
+ */
+function truncationMessage(label, kind, { truncatedBy, limit, scanned, matchCount }) {
+  const count = (value, noun) => (Number.isSafeInteger(value) ? String(value) + ' ' + noun : 'some ' + noun)
+  const work = ' after checking ' + count(scanned, 'element(s)') + ' and finding ' + count(matchCount, 'match(es)')
   const unsure = ', so a unique target cannot be established. '
+  const scoped = 'Use an XPath scoped to the part of the page that holds the target, or a CSS selector.'
+  const narrower = kind === 'text' ? 'Use longer, more specific text or an XPath.' : 'Use a narrower XPath.'
+  const limitText = Number.isSafeInteger(limit) ? ' (' + String(limit) + ')' : ''
   if (truncatedBy === 'budget') {
-    return 'Searching the page for the ' + label + ' ran out of time after '
-      + String(total) + ' match(es)' + unsure
-      + 'Use an XPath scoped to the part of the page that holds the target, or a CSS selector.'
+    return 'Searching the page for the ' + label + ' reached its time limit'
+      + (Number.isSafeInteger(limit) ? ' (' + String(limit) + ' ms)' : '') + work + unsure + scoped
   }
   if (truncatedBy === 'scan') {
-    return 'The page has too many elements to search for the ' + label + ' (the scan stopped after '
-      + String(total) + ' match(es))' + unsure
-      + 'Use an XPath scoped to the part of the page that holds the target, or a CSS selector.'
+    return 'Searching the page for the ' + label + ' reached the element limit' + limitText + work + unsure + scoped
   }
   if (truncatedBy === 'candidates') {
-    return 'More visible elements match the ' + label + ' than can be listed' + unsure
-      + (kind === 'text' ? 'Use longer, more specific text or an XPath.' : 'Use a narrower XPath.')
+    return 'The ' + label + ' reached the visible-candidate limit' + limitText + work + unsure + narrower
   }
-  return 'The ' + label + ' matched too many elements to scan (stopped after ' + String(total) + ' matches)'
-    + unsure + (kind === 'text' ? 'Use longer, more specific text or an XPath.' : 'Use a narrower XPath.')
+  return 'The ' + label + ' reached the match limit' + limitText + work + unsure + narrower
 }
 
 /** Interactive controls first, then innermost text matches; stable otherwise. */
