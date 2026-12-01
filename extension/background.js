@@ -8763,10 +8763,14 @@ function claimCaptureDownload(state, item) {
   if (state.ownedDownloads.has(item.id)) return
   const entry = { urls: [item.url, item.finalUrl].map(captureClaimKey).filter(value => value !== undefined), paused: false }
   state.ownedDownloads.set(item.id, entry)
-  // A small file can finish before the pause lands; such a download is not
-  // ours to remove from disk, so it is only tracked while paused.
-  state.pendingPauses.add(chrome.downloads.pause(item.id).then(() => { entry.paused = true }, () => {
-    state.ownedDownloads.delete(item.id)
+  // A page-built (blob:) or small file can finish before the pause lands.
+  // A completed download stays tracked only so that, once the workspace holds
+  // that same file, the duplicate can be removed from disk; it is never
+  // resumed or otherwise touched.
+  state.pendingPauses.add(chrome.downloads.pause(item.id).then(() => { entry.paused = true }, async () => {
+    const [current] = await chrome.downloads.search({ id: item.id }).catch(() => [])
+    if (current?.state === 'complete') entry.completed = true
+    else state.ownedDownloads.delete(item.id)
   }))
   const suggestedFileName = captureSuggestedFileName(item.filename)
   const fromPopup = state.openedTabs.has(item.tabId) || !entry.urls.some(value => state.clickDownloadUrls.has(value))
@@ -8864,7 +8868,8 @@ async function disarmCaptureDownloadSources(state) {
  */
 async function settleCaptureDownloads(owned, savedUrl, savedBytes) {
   const saved = captureClaimKey(savedUrl)
-  const paused = [...owned].filter(([, entry]) => entry.paused !== false)
+  const tracked = [...owned].filter(([, entry]) => entry.paused !== false || entry.completed === true)
+  const paused = tracked.filter(([, entry]) => entry.completed !== true)
   owned.clear()
   // The saved file's own download: the one at the saved URL, or else (when the
   // file was read from the page's response or blob, so the download has a
@@ -8872,9 +8877,9 @@ async function settleCaptureDownloads(owned, savedUrl, savedBytes) {
   // byte count. Only a download the clicked tab confirmed is considered, and
   // at most one is erased.
   let match = saved === undefined ? undefined
-    : paused.find(([, entry]) => entry.ambiguous !== true && entry.urls.includes(saved))
+    : tracked.find(([, entry]) => entry.ambiguous !== true && entry.urls.includes(saved))
   if (match === undefined && saved !== undefined && Number.isSafeInteger(savedBytes) && savedBytes > 0) {
-    for (const candidate of paused) {
+    for (const candidate of tracked) {
       if (candidate[1].ambiguous === true) continue
       if (await chromeDownloadBytes(candidate[0]) === savedBytes) {
         match = candidate
@@ -8882,10 +8887,21 @@ async function settleCaptureDownloads(owned, savedUrl, savedBytes) {
       }
     }
   }
+  if (match !== undefined && match[1].completed === true) await removeCompletedChromeDownload(match[0])
   for (const [id] of paused) {
     if (match !== undefined && id === match[0]) await discardChromeDownload(id)
     else await resumeChromeDownload(id)
   }
+}
+
+/**
+ * Remove a download that completed before it could be paused, once the
+ * workspace holds that same file: delete the duplicate from disk, then drop it
+ * from Chrome's list.
+ */
+async function removeCompletedChromeDownload(id) {
+  try { await chrome.downloads.removeFile(id) } catch {}
+  try { await chrome.downloads.erase({ id }) } catch {}
 }
 
 /** The size Chrome reports for one download, when it knows it. */

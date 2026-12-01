@@ -339,7 +339,7 @@ const CAPTURE_FUNCTION_NAMES = [
   'networkResponseDisposition', 'captureOwnsDownload', 'captureOwnsTab', 'takeCaptureClaim', 'addCaptureClaim',
   'captureClaimKey', 'discardChromeDownload', 'readCaptureCleanups', 'writeCaptureCleanups', 'takeCaptureCleanup',
   'expireCaptureCleanups',
-  'resumeChromeDownload', 'chromeDownloadBytes', 'closeCaptureDownloadTab', 'recordCaptureDownloadCandidate', 'createCaptureDownloadState',
+  'resumeChromeDownload', 'chromeDownloadBytes', 'removeCompletedChromeDownload', 'closeCaptureDownloadTab', 'recordCaptureDownloadCandidate', 'createCaptureDownloadState',
   'confirmCaptureDownloads', 'confirmCaptureTab', 'claimCaptureDownload', 'settleCaptureDownloads',
   'markAmbiguousCaptureDownloads', 'holdCaptureDownloads', 'finishCaptureDownload',
   'loadCaptureDownloadResponseBody', 'armCaptureDownloadSources', 'disarmCaptureDownloadSources',
@@ -405,7 +405,7 @@ function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClic
 /** A fake chrome namespace plus the scripting and CDP stubs the capture calls. */
 function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https://shop.test/page' } } = {}) {
   const listeners = { downloads: new Set(), tabs: new Set(), tabUpdates: new Set(), debugger: new Set() }
-  const calls = { cancelled: [], erased: [], paused: [], resumed: [], removedTabs: [], commands: [], responseBodies: [] }
+  const calls = { cancelled: [], erased: [], paused: [], resumed: [], removedFiles: [], removedTabs: [], commands: [], responseBodies: [] }
   const openedTabs = new Map()
   const environment = {
     calls,
@@ -437,7 +437,10 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
       },
       async cancel(id) { calls.cancelled.push(id) },
       async erase({ id }) { calls.erased.push(id) },
-      async search({ id }) { return [{ id, totalBytes: environment.downloadSizes?.[id] ?? 0 }] },
+      async search({ id }) {
+        return [{ id, totalBytes: environment.downloadSizes?.[id] ?? 0, state: environment.downloadStates?.[id] ?? 'in_progress' }]
+      },
+      async removeFile(id) { calls.removedFiles.push(id) },
       async pause(id) {
         if (environment.pauseFails) throw new Error('Download must be in progress')
         calls.paused.push(id)
@@ -680,15 +683,78 @@ describe('capture download orchestration', () => {
     assert.deepEqual(environment.calls.resumed, environment.calls.paused)
   })
 
-  it('does not erase a download that finished before it could be paused', async () => {
+  it('removes the duplicate of a saved file whose download completed before it could be paused', async () => {
+    // La Poste and Bouygues save the PDF through a page-built blob:, which
+    // completes at once. The workspace holds the same file, so the copy in
+    // Downloads is removed, but only after the confirmed save.
+    const bytes = Buffer.from('%PDF-1.7 fast')
     const environment = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 83, url: 'https://shop.test/tiny.pdf', mime: 'application/pdf' }),
+      click: env => {
+        env.debuggerEvent('Network.responseReceived', {
+          requestId: 'r3', type: 'XHR',
+          response: { url: 'https://shop.test/api/invoice', status: 200, mimeType: 'application/pdf', headers: {} },
+        })
+        env.debuggerEvent('Network.loadingFinished', { requestId: 'r3', encodedDataLength: bytes.length })
+        for (const start = Date.now(); Date.now() - start < 3;);
+        env.tabDownload({ id: 83, url: 'blob:https://shop.test/77', mime: 'application/pdf' })
+      },
+    })
+    environment.responseBody({ body: bytes.toString('base64'), base64Encoded: true })
+    environment.pauseFails = true
+    environment.downloadStates = { 83: 'complete' }
+    environment.downloadSizes = { 83: bytes.length }
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    assert.equal(result.via, 'response')
+    assert.deepEqual(environment.calls.removedFiles, [], 'nothing is removed before the save is confirmed')
+    await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: bytes.length })
+    assert.deepEqual(environment.calls.removedFiles, [83])
+    assert.deepEqual(environment.calls.erased, [83])
+    assert.deepEqual(environment.calls.resumed, [])
+  })
+
+  it('never removes a completed download when the save fails', async () => {
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({ id: 84, url: 'https://shop.test/tiny.pdf', mime: 'application/pdf' }),
     })
     environment.pauseFails = true
+    environment.downloadStates = { 84: 'complete' }
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
-    assert.equal(result.captured, true)
+    await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: false })
+    assert.deepEqual(environment.calls.removedFiles, [])
+    assert.deepEqual(environment.calls.erased, [])
+  })
+
+  it('never removes a completed download of a different file than the one saved', async () => {
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.debuggerEvent('Network.responseReceived', {
+          requestId: 'r4', type: 'XHR',
+          response: { url: 'https://shop.test/api/a', status: 200, mimeType: 'application/pdf', headers: {} },
+        })
+        env.debuggerEvent('Network.loadingFinished', { requestId: 'r4', encodedDataLength: 5 })
+        for (const start = Date.now(); Date.now() - start < 3;);
+        env.tabDownload({ id: 86, url: 'blob:https://shop.test/other', mime: 'application/pdf' })
+      },
+    })
+    environment.responseBody({ body: Buffer.from('%PDF-').toString('base64'), base64Encoded: true })
+    environment.pauseFails = true
+    environment.downloadStates = { 86: 'complete' }
+    environment.downloadSizes = { 86: 999 }
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: 5 })
+    assert.deepEqual(environment.calls.removedFiles, [])
+    assert.deepEqual(environment.calls.erased, [])
+  })
+
+  it('leaves a download that completed before the pause and failed to be tracked', async () => {
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({ id: 85, url: 'https://shop.test/x.pdf', mime: 'application/pdf' }),
+    })
+    environment.pauseFails = true
+    environment.downloadStates = { 85: 'interrupted' }
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
     assert.equal(result.captureId, undefined)
-    assert.deepEqual(environment.calls.cancelled, [])
+    assert.deepEqual(environment.calls.removedFiles, [])
     assert.deepEqual(environment.calls.erased, [])
   })
 
