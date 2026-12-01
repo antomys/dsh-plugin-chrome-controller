@@ -339,7 +339,7 @@ const CAPTURE_FUNCTION_NAMES = [
   'networkResponseDisposition', 'captureOwnsDownload', 'captureOwnsTab', 'takeCaptureClaim', 'addCaptureClaim',
   'captureClaimKey', 'discardChromeDownload', 'readCaptureCleanups', 'writeCaptureCleanups', 'takeCaptureCleanup',
   'expireCaptureCleanups',
-  'resumeChromeDownload', 'closeCaptureDownloadTab', 'recordCaptureDownloadCandidate', 'createCaptureDownloadState',
+  'resumeChromeDownload', 'chromeDownloadBytes', 'closeCaptureDownloadTab', 'recordCaptureDownloadCandidate', 'createCaptureDownloadState',
   'confirmCaptureDownloads', 'confirmCaptureTab', 'claimCaptureDownload', 'settleCaptureDownloads',
   'markAmbiguousCaptureDownloads', 'holdCaptureDownloads', 'finishCaptureDownload',
   'loadCaptureDownloadResponseBody', 'armCaptureDownloadSources', 'disarmCaptureDownloadSources',
@@ -437,6 +437,7 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
       },
       async cancel(id) { calls.cancelled.push(id) },
       async erase({ id }) { calls.erased.push(id) },
+      async search({ id }) { return [{ id, totalBytes: environment.downloadSizes?.[id] ?? 0 }] },
       async pause(id) {
         if (environment.pauseFails) throw new Error('Download must be in progress')
         calls.paused.push(id)
@@ -576,6 +577,53 @@ describe('capture download orchestration', () => {
     assert.deepEqual(environment.calls.erased, [])
     assert.deepEqual(await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true }), { settled: false })
     assert.deepEqual(environment.calls.erased, [])
+  })
+
+  it('erases the download of a file that was saved from the page response, matched by size', async () => {
+    // Bouygues: the click fetches the PDF (read from the response) and then
+    // downloads it through a blob: URL, so the download's URL differs.
+    const bytes = Buffer.from('%PDF-1.7 invoice body')
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.debuggerEvent('Network.responseReceived', {
+          requestId: 'r1', type: 'XHR',
+          response: { url: 'https://api.shop.test/invoices/1', status: 200, mimeType: 'application/pdf', headers: {} },
+        })
+        env.debuggerEvent('Network.loadingFinished', { requestId: 'r1', encodedDataLength: bytes.length })
+        // The page saves its fetched bytes a moment later, through a blob:.
+        for (const start = Date.now(); Date.now() - start < 3;);
+        env.tabDownload({ id: 91, url: 'blob:https://shop.test/5e1c', mime: 'application/pdf' })
+      },
+    })
+    environment.responseBody({ body: bytes.toString('base64'), base64Encoded: true })
+    environment.downloadSizes = { 91: bytes.length }
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    assert.equal(result.via, 'response')
+    await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: bytes.length })
+    assert.deepEqual(environment.calls.erased, [91])
+    assert.deepEqual(environment.calls.resumed, [])
+  })
+
+  it('resumes a download whose size differs from the saved file', async () => {
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.debuggerEvent('Network.responseReceived', {
+          requestId: 'r2', type: 'XHR',
+          response: { url: 'https://api.shop.test/invoices/2', status: 200, mimeType: 'application/pdf', headers: {} },
+        })
+        env.debuggerEvent('Network.loadingFinished', { requestId: 'r2', encodedDataLength: 10 })
+        // A later, different download: not the file that was saved.
+        for (const start = Date.now(); Date.now() - start < 3;);
+        env.tabDownload({ id: 92, url: 'blob:https://shop.test/other', mime: 'application/pdf' })
+      },
+    })
+    environment.responseBody({ body: Buffer.from('%PDF-1.7 a').toString('base64'), base64Encoded: true })
+    environment.downloadSizes = { 92: 99_999 }
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    assert.equal(result.via, 'response')
+    await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: 10 })
+    assert.deepEqual(environment.calls.erased, [])
+    assert.deepEqual(environment.calls.resumed, [92])
   })
 
   it('erases only the saved file and resumes another download the click started', async () => {

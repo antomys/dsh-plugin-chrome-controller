@@ -316,7 +316,7 @@ describe('dsh_browser_capture_download', () => {
       assert.equal(result.saved, true)
       assert.equal(JSON.stringify(result).includes('cap-1'), false)
       const finish = server.seen.find(command => command.method === 'page.captureDownloadFinish')
-      assert.deepEqual(finish?.params, { captureId: 'cap-1', saved: true })
+      assert.deepEqual(finish?.params, { captureId: 'cap-1', saved: true, bytes: pdf.length })
     } finally {
       await server.stop()
     }

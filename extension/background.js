@@ -8862,19 +8862,40 @@ async function disarmCaptureDownloadSources(state) {
  * that file, so the download for it is cancelled and erased; every other owned
  * download is resumed, so Chrome finishes it as if the capture never ran.
  */
-async function settleCaptureDownloads(owned, savedUrl) {
+async function settleCaptureDownloads(owned, savedUrl, savedBytes) {
   const saved = captureClaimKey(savedUrl)
-  let erased = false
-  for (const [id, entry] of owned) {
-    if (entry.paused === false) continue
-    if (!erased && entry.ambiguous !== true && saved !== undefined && entry.urls.includes(saved)) {
-      erased = true
-      await discardChromeDownload(id)
-    } else {
-      await resumeChromeDownload(id)
+  const paused = [...owned].filter(([, entry]) => entry.paused !== false)
+  owned.clear()
+  // The saved file's own download: the one at the saved URL, or else (when the
+  // file was read from the page's response or blob, so the download has a
+  // different URL, often a blob:) the one Chrome sizes at exactly the saved
+  // byte count. Only a download the clicked tab confirmed is considered, and
+  // at most one is erased.
+  let match = saved === undefined ? undefined
+    : paused.find(([, entry]) => entry.ambiguous !== true && entry.urls.includes(saved))
+  if (match === undefined && saved !== undefined && Number.isSafeInteger(savedBytes) && savedBytes > 0) {
+    for (const candidate of paused) {
+      if (candidate[1].ambiguous === true) continue
+      if (await chromeDownloadBytes(candidate[0]) === savedBytes) {
+        match = candidate
+        break
+      }
     }
   }
-  owned.clear()
+  for (const [id] of paused) {
+    if (match !== undefined && id === match[0]) await discardChromeDownload(id)
+    else await resumeChromeDownload(id)
+  }
+}
+
+/** The size Chrome reports for one download, when it knows it. */
+async function chromeDownloadBytes(id) {
+  try {
+    const [item] = await chrome.downloads.search({ id })
+    if (Number.isSafeInteger(item?.totalBytes) && item.totalBytes > 0) return item.totalBytes
+    if (Number.isSafeInteger(item?.fileSize) && item.fileSize > 0) return item.fileSize
+  } catch {}
+  return undefined
 }
 
 /**
@@ -8953,7 +8974,8 @@ async function finishCaptureDownload(params) {
   const entry = typeof params?.captureId === 'string' ? await takeCaptureCleanup(params.captureId) : undefined
   if (entry === undefined) return { settled: false }
   const saved = params.saved === true
-  await settleCaptureDownloads(new Map(entry.owned), saved ? entry.selectedUrl : undefined)
+  await settleCaptureDownloads(new Map(entry.owned), saved ? entry.selectedUrl : undefined,
+    saved && Number.isSafeInteger(params.bytes) ? params.bytes : undefined)
   return { settled: true, saved }
 }
 
