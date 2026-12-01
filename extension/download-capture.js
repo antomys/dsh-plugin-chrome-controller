@@ -51,6 +51,33 @@ export function candidateFileName(candidate) {
   }
 }
 
+export const MAX_CAPTURE_ACCEPT_ENTRIES = 10
+export const MAX_CAPTURE_ACCEPT_CHARS = 100
+
+// The entry shapes matchesAccept understands: an extension with or without its
+// dot ("zip", ".zip"), a full MIME type ("application/pdf"), or a MIME prefix
+// ending in "/" ("application/").
+const ACCEPT_EXTENSION_PATTERN = /^\.?[A-Za-z0-9]{1,16}$/u
+const ACCEPT_MIME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*\/(?:[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*)?$/u
+
+/**
+ * Validate a capture accept list and return it trimmed. The plugin and the
+ * extension both call this, so a value one accepts the other accepts too.
+ */
+export function requireAcceptList(value) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_CAPTURE_ACCEPT_ENTRIES) {
+    throw new Error('accept must contain 1 to ' + String(MAX_CAPTURE_ACCEPT_ENTRIES) + ' MIME types or extensions')
+  }
+  return value.map(entry => {
+    const trimmed = typeof entry === 'string' ? entry.trim() : ''
+    if (trimmed.length < 1 || trimmed.length > MAX_CAPTURE_ACCEPT_CHARS
+      || (!ACCEPT_EXTENSION_PATTERN.test(trimmed) && !ACCEPT_MIME_PATTERN.test(trimmed))) {
+      throw new Error('accept entries must be MIME types or extensions such as application/pdf, application/, .zip, or zip')
+    }
+    return trimmed
+  })
+}
+
 /** Normalize one accept entry: ".zip" or "zip" is an extension, otherwise a MIME type. */
 function acceptEntry(value) {
   const entry = String(value ?? '').trim().toLowerCase()

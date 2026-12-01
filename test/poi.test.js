@@ -5,7 +5,7 @@ import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } fro
 
 const background = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
 function extract(name) {
-  const match = new RegExp('(async )?function ' + name + '\\([\\s\\S]*?\\n\\}\\n', 'u').exec(background)
+  const match = new RegExp('(async )?function ' + name + '\\([\\s\\S]*?\\r?\\n\\}\\r?\\n', 'u').exec(background)
   assert.ok(match, name + ' is present in background.js')
   return match[0]
 }

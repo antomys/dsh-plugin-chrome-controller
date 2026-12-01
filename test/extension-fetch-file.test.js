@@ -15,7 +15,7 @@ const fetchFileAsBase64 = new Function('return ' + match[0])()
  * token helpers, evaluated with stubbed Chrome APIs and the real fetchFileAsBase64.
  */
 function extractFunction(name) {
-  const found = new RegExp('(async )?function ' + name + '\\([\\s\\S]*?\\n\\}\\n', 'u').exec(source)
+  const found = new RegExp('(async )?function ' + name + '\\([\\s\\S]*?\\r?\\n\\}\\r?\\n', 'u').exec(source)
   assert.ok(found, name + ' is present in background.js')
   return found[0]
 }

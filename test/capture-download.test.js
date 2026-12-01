@@ -51,7 +51,9 @@ describe('dsh_browser_capture_download', () => {
       /index must be a non-negative integer used with xpath or text/u)
     await assert.rejects(target.execute({ tabId: 7, selector: 'a', filename: '../invoice.pdf' }, exec()),
       /filename must be a simple file name without path separators/u)
-    await assert.rejects(target.execute({ tabId: 7, selector: 'a', accept: ['html'] }, exec()),
+    // A bare word is an extension ("zip" means ".zip"), as matchesAccept reads
+    // it, so the validator only refuses what matchesAccept could not use.
+    await assert.rejects(target.execute({ tabId: 7, selector: 'a', accept: ['html page'] }, exec()),
       /accept entries must be MIME types or extensions/u)
     await assert.rejects(target.execute({ tabId: 7, selector: 'a', accept: [42] }, exec()),
       /accept entries must be MIME types or extensions/u)
@@ -334,6 +336,33 @@ describe('dsh_browser_capture_download', () => {
       assert.deepEqual(finish?.params, { captureId: 'cap-1', saved: true, bytes: pdf.length })
     } finally {
       await server.stop()
+    }
+  })
+
+  it('tells the caller when a copy stays in Downloads, or why cleanup did not happen', async () => {
+    for (const [reply, expected] of [
+      [{ settled: true, saved: true, removed: 1, leftInDownloads: 0 }, undefined],
+      [{ settled: true, saved: true, removed: 0, leftInDownloads: 2 }, { leftInDownloads: 2 }],
+      [{ settled: false, reason: 'the capture was already settled, most likely after its wait expired' },
+        { leftInDownloads: 'unknown', cleanup: 'the capture was already settled, most likely after its wait expired' }],
+    ]) {
+      context = fakePluginContext({ root })
+      await apply(context)
+      const pdf = Buffer.from('%PDF-1.7 report')
+      const server = await pairAndServe(command => command.method === 'page.captureDownload' ? capturedPdf(pdf) : reply)
+      try {
+        const result = await tool().execute({ tabId: 7, selector: 'a', filename: 'r-' + String(Math.random()).slice(2) + '.pdf' }, exec())
+        assert.equal(result.saved, true)
+        if (expected === undefined) {
+          assert.equal('leftInDownloads' in result, false)
+          assert.equal('cleanup' in result, false)
+        } else {
+          assert.deepEqual({ leftInDownloads: result.leftInDownloads, ...(result.cleanup ? { cleanup: result.cleanup } : {}) }, expected)
+        }
+      } finally {
+        await server.stop()
+        for (const dispose of context.disposers ?? []) await dispose?.()
+      }
     }
   })
 

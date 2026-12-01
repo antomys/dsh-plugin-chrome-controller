@@ -10,7 +10,7 @@ import { call, fakePluginContext, pairAndAnswer } from './helpers/plugin-harness
 // evaluated on its own (the same approach as extension-fetch-file.test.js).
 const source = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
 function extractFunction(name) {
-  const found = new RegExp('(async )?function ' + name + '\\([\\s\\S]*?\\n\\}\\n', 'u').exec(source)
+  const found = new RegExp('(async )?function ' + name + '\\([\\s\\S]*?\\r?\\n\\}\\r?\\n', 'u').exec(source)
   assert.ok(found, name + ' is present in background.js')
   return found[0]
 }
