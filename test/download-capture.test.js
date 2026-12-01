@@ -378,7 +378,7 @@ const SHIPPED_CAPTURE_CONSTANTS = [
   'DEFAULT_CAPTURE_DOWNLOAD_TIMEOUT_MS', 'MAX_CAPTURE_DOWNLOAD_TIMEOUT_MS', 'CAPTURE_DOWNLOAD_POLL_MS',
   'CAPTURE_DOWNLOAD_SPY_READ_MS',
   'MAX_CAPTURE_DOWNLOAD_CANDIDATES', 'MAX_CAPTURE_DOWNLOAD_RESPONSE_BODIES', 'MAX_CAPTURE_DOWNLOAD_NETWORK_BYTES',
-  'MAX_CAPTURE_DOWNLOAD_ALSO', 'MAX_FETCH_FILE_BYTES', 'CAPTURE_DOWNLOAD_CLEANUP_WAIT_MS',
+  'MAX_CAPTURE_DOWNLOAD_ALSO', 'MAX_FETCH_FILE_BYTES', 'CAPTURE_DOWNLOAD_CLEANUP_WAIT_MS', 'CAPTURE_DOWNLOAD_TAIL_MS',
   'CAPTURE_CLEANUP_KEY', 'CAPTURE_CLEANUP_ALARM',
 ]
 const TIMING_OVERRIDES = { CAPTURE_DOWNLOAD_POLL_MS: '20', CAPTURE_DOWNLOAD_SPY_READ_MS: '0' }
@@ -868,6 +868,28 @@ describe('capture download orchestration', () => {
     ])
     const ids = Object.keys(env.session.get('dsh-capture-download-cleanups') ?? {})
     assert.ok(ids.includes(a.captureId) && ids.includes(b.captureId), 'neither concurrent record is lost')
+  })
+
+  it('claims a download the page starts just after its response was read', async () => {
+    // Bouygues: the click fetches the PDF, the response is read at once, and
+    // the page saves those bytes through its own link a moment later. Without
+    // a tail window the sources are already disarmed and that download is
+    // never claimed, so its copy is never removed from Downloads.
+    const bytes = Buffer.from('%PDF-1.7 bouygues')
+    const environment = createCaptureEnvironment({ click: () => {} })
+    environment.responses = [{ url: 'https://api.shop.test/invoice/1', type: 'application/pdf', size: bytes.length, at: 1 }]
+    environment.responsePayload = () => ({ base64: bytes.toString('base64'), bytes: bytes.length, contentType: 'application/pdf' })
+    // The page's own download starts while the capture is still listening.
+    setTimeout(() => environment.tabDownload({
+      id: 121, url: 'blob:https://shop.test/late', mime: 'application/pdf',
+    }), 60)
+    environment.downloadSizes = { 121: bytes.length }
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    assert.equal(result.via, 'response')
+    assert.deepEqual(environment.calls.paused, [121], 'the late download is claimed')
+    const settled = await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: bytes.length })
+    assert.deepEqual(environment.calls.erased, [121])
+    assert.equal(settled.leftInDownloads, 0)
   })
 
   it('leaves a download this tool could never fetch to Chrome, without pausing it', async () => {

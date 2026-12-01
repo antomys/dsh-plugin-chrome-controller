@@ -143,6 +143,11 @@ const PAGINATION_LIMITS = Object.freeze({ maxRows: 1_000, maxColumns: 30, maxPag
 const DEFAULT_CAPTURE_DOWNLOAD_TIMEOUT_MS = 10_000
 const MAX_CAPTURE_DOWNLOAD_TIMEOUT_MS = 30_000
 const CAPTURE_DOWNLOAD_POLL_MS = 100
+// After the first acceptable file is found, keep listening a little longer: a
+// page that fetches the bytes and then saves them through its own link starts
+// the download after the response has been read, and a download that is not
+// claimed while the sources are armed is never removed from Downloads.
+const CAPTURE_DOWNLOAD_TAIL_MS = 1_500
 const CAPTURE_DOWNLOAD_SPY_READ_MS = 200
 const MAX_CAPTURE_DOWNLOAD_CANDIDATES = 50
 const MAX_CAPTURE_DOWNLOAD_RESPONSE_BODIES = 10
@@ -9272,12 +9277,24 @@ async function captureDownload(params, signal) {
       await armCaptureDownloadSources(state, target)
       await dispatchClickAt(target, tabId, clickPoint.x, clickPoint.y, clickPoint.beforePress, clickPoint.beforePress)
       const deadline = Date.now() + timeoutMs
+      let chosen
+      let tailUntil = 0
       for (;;) {
         signal?.throwIfAborted()
         await collectCaptureDownloadCandidates(state)
         const choice = chooseCapturedDownload(state)
-        if (choice !== undefined) {
-          result = capturedDownloadResult(state, choice)
+        if (choice !== undefined && chosen === undefined) {
+          chosen = capturedDownloadResult(state, choice)
+          tailUntil = Date.now() + CAPTURE_DOWNLOAD_TAIL_MS
+        }
+        if (chosen !== undefined) {
+          result = chosen
+          // The file is known; keep the sources armed until the download this
+          // click started is claimed, so its copy can be removed after the save.
+          if (state.ownedDownloads.size === 0 && Date.now() < tailUntil) {
+            await delay(CAPTURE_DOWNLOAD_POLL_MS, signal ?? new AbortController().signal)
+            continue
+          }
           break
         }
         const remaining = deadline - Date.now()
