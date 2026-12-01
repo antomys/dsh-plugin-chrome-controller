@@ -1148,7 +1148,7 @@ describe('capture download and later dialogs', () => {
     const { createContext, runInContext } = await import('node:vm')
     const { SENSITIVE_QUERY_KEY } = await import('../extension/evaluation-sanitize.js')
     const { DOMAIN_FILTER_KEY, compileDomainFilter } = await import('../extension/origin.js')
-    const { MAX_TEXT_CHARS, MAX_XPATH_CHARS, normalizeText, selectElementTarget } = await import('../extension/element-target.js')
+    const { normalizeText, selectElementTarget, validateTargetDeclaration } = await import('../extension/element-target.js')
     const worker = source.slice(0, source.indexOf('chrome.runtime.onInstalled.addListener'))
       .replace(/^import\s[\s\S]*?from\s+'[^']+'\r?\n/gmu, '')
     let pageEnabled = false
@@ -1159,7 +1159,7 @@ describe('capture download and later dialogs', () => {
       return { addListener: l => set.add(l), removeListener: l => set.delete(l), hasListeners: () => set.size > 0 }
     }
     const context = createContext({
-      SENSITIVE_QUERY_KEY, MAX_TEXT_CHARS, MAX_XPATH_CHARS, normalizeText, selectElementTarget, matchesAccept, selectDownloadCandidate,
+      SENSITIVE_QUERY_KEY, normalizeText, selectElementTarget, validateTargetDeclaration, matchesAccept, selectDownloadCandidate,
       DOMAIN_FILTER_KEY, compileDomainFilter, AbortController, AbortSignal, URL, crypto, performance, setTimeout, clearTimeout,
       chrome: {
         storage: {
