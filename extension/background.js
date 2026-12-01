@@ -8440,8 +8440,15 @@ function requireCaptureAccept(value) {
   return value.map(entry => {
     if (typeof entry !== 'string') throw new Error('accept entries must be MIME types or extensions')
     const trimmed = entry.trim()
-    if (trimmed === '' || trimmed.length > MAX_CAPTURE_DOWNLOAD_ACCEPT_CHARS || /\s/u.test(trimmed)) {
-      throw new Error('accept entries must be MIME types or extensions')
+    if (trimmed.length > MAX_CAPTURE_DOWNLOAD_ACCEPT_CHARS) {
+      throw new Error('accept entries must be MIME types or extensions such as application/pdf or .zip')
+    }
+    // Same shape the host validator enforces, so a value accepted there is
+    // accepted here and vice versa.
+    const extension = /^\.[A-Za-z0-9]{1,16}$/u.test(trimmed)
+    const mime = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$/u.test(trimmed)
+    if (!extension && !mime) {
+      throw new Error('accept entries must be MIME types or extensions such as application/pdf or .zip')
     }
     return trimmed
   })
@@ -8589,6 +8596,13 @@ async function closeCaptureDownloadTab(tabId) {
 
 /** Record one capture candidate, keeping the bounded list. */
 function recordCaptureDownloadCandidate(state, candidate) {
+  // One budget for every captured file, so a page that keeps building blobs
+  // cannot pin an unbounded amount of memory in the service worker.
+  const bytes = Number.isSafeInteger(candidate?.bytes) && candidate.bytes > 0 ? candidate.bytes : 0
+  if (bytes > 0) {
+    if (state.capturedBytes + bytes > MAX_CAPTURE_DOWNLOAD_NETWORK_BYTES) return
+    state.capturedBytes += bytes
+  }
   if (state.candidates.length < MAX_CAPTURE_DOWNLOAD_CANDIDATES) state.candidates.push(candidate)
 }
 
@@ -8629,6 +8643,8 @@ function createCaptureDownloadState({ tabId, tabUrl, tabOrigin, accept }) {
     responseRequests: new Map(),
     responseBodies: 0,
     networkBytes: 0,
+    // Every captured candidate's bytes, whatever its source.
+    capturedBytes: 0,
     pendingBodies: new Set(),
     target: undefined,
   }
@@ -8775,6 +8791,9 @@ function claimCaptureDownload(state, item) {
   const url = captureCandidateUrl(item.finalUrl || item.url)
   const contentType = typeof item.mime === 'string' ? item.mime : ''
   if (url === undefined || !matchesAccept({ url, contentType }, state.accept)) return
+  // The plugin refuses to fetch a file this large, so this download could never
+  // be saved from its URL: leave it to Chrome instead of pausing it for nothing.
+  if (Number.isSafeInteger(item.fileSize) && item.fileSize > MAX_FETCH_FILE_BYTES) return
   if (state.ownedDownloads.has(item.id)) return
   const entry = { urls: [item.url, item.finalUrl].map(captureClaimKey).filter(value => value !== undefined), paused: false }
   state.ownedDownloads.set(item.id, entry)

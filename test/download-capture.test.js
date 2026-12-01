@@ -367,15 +367,21 @@ const CAPTURE_CONSTANTS = [
 ]
 
 function extractCaptureFunction(name) {
-  const found = new RegExp('^(?:async )?function ' + name + '\\([\\s\\S]*?\\n\\}\\n', 'mu').exec(source)
+  // \r?\n so a checkout with CRLF line endings still extracts the function.
+  const found = new RegExp('^(?:async )?function ' + name + '\\([\\s\\S]*?\\r?\\n\\}\\r?\\n', 'mu').exec(source)
   assert.ok(found, name + ' is present in background.js')
   return found[0]
 }
 
 /** Evaluate the capture orchestration with injected Chrome stubs. */
-function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClick }) {
+function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClick, byteBudget }) {
+  const constants = byteBudget === undefined
+    ? CAPTURE_CONSTANTS
+    // A tiny budget, so a budget test does not have to move 20 MiB around.
+    : CAPTURE_CONSTANTS.map(line => line.startsWith('const MAX_CAPTURE_DOWNLOAD_NETWORK_BYTES')
+      ? 'const MAX_CAPTURE_DOWNLOAD_NETWORK_BYTES = ' + String(byteBudget) : line)
   const body = [
-    ...CAPTURE_CONSTANTS,
+    ...constants,
     ...CAPTURE_FUNCTION_NAMES.map(extractCaptureFunction),
     'return { captureDownload, finishCaptureDownload, expireCaptureCleanups }',
   ].join('\n')
@@ -403,7 +409,7 @@ function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClic
 }
 
 /** A fake chrome namespace plus the scripting and CDP stubs the capture calls. */
-function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https://shop.test/page' } } = {}) {
+function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https://shop.test/page' }, byteBudget } = {}) {
   const listeners = { downloads: new Set(), tabs: new Set(), tabUpdates: new Set(), debugger: new Set() }
   const calls = { cancelled: [], erased: [], paused: [], resumed: [], removedFiles: [], removedTabs: [], commands: [], responseBodies: [] }
   const openedTabs = new Map()
@@ -413,6 +419,7 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
     blobs: [],
     blobPayload: () => undefined,
     spyUninstalled: false,
+    byteBudget,
   }
   const session = new Map()
   const alarms = new Map()
@@ -517,6 +524,7 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
     chrome,
     debuggerCommand,
     runInFrame,
+    byteBudget: environment.byteBudget,
     dispatchClick: async () => { await click(environment) },
   })
   return environment
@@ -725,6 +733,42 @@ describe('capture download orchestration', () => {
     assert.deepEqual(environment.calls.removedFiles, [87])
     assert.deepEqual(environment.calls.cancelled, [], 'a completed download cannot be cancelled')
     assert.deepEqual(environment.calls.erased, [87])
+  })
+
+  it('leaves a download this tool could never fetch to Chrome, without pausing it', async () => {
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({
+        id: 88, url: 'https://shop.test/huge.iso', mime: 'application/octet-stream', fileSize: 40 * 1024 * 1024,
+      }),
+    })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 200 })
+    assert.equal(result.captured, false)
+    assert.deepEqual(environment.calls.paused, [])
+    assert.deepEqual(environment.calls.cancelled, [])
+    assert.deepEqual(environment.calls.erased, [])
+  })
+
+  it('keeps captured candidates inside one shared byte budget', async () => {
+    const first = Buffer.from('%PDF-1.7 first')
+    const second = Buffer.from('%PDF-1.7 second')
+    // Room for one candidate only.
+    const environment = createCaptureEnvironment({ click: () => {}, byteBudget: first.length + 4 })
+    environment.responses = [
+      { url: 'https://shop.test/a.pdf', type: 'application/pdf', size: first.length, at: 1 },
+      { url: 'https://shop.test/b.pdf', type: 'application/pdf', size: second.length, at: 2 },
+    ]
+    const payloads = [first, second]
+    environment.responsePayload = () => {
+      const body = payloads.shift() ?? second
+      return { base64: body.toString('base64'), bytes: body.length, contentType: 'application/pdf' }
+    }
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    assert.equal(result.captured, true)
+    assert.equal(result.via, 'response')
+    assert.equal(Buffer.from(result.base64, 'base64').toString(), '%PDF-1.7 first')
+    // The second candidate would exceed the budget and is dropped, so it is not
+    // reported as also seen.
+    assert.deepEqual(result.also, [])
   })
 
   it('never removes a completed download when the save fails', async () => {
