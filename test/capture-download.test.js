@@ -274,6 +274,21 @@ describe('dsh_browser_capture_download', () => {
     assert.deepEqual(await readFile(join(root, '.tmp', 'downloads', 'inv.pdf')), pdf)
   })
 
+  it('never saves unconfined when no sandbox backend is usable', async () => {
+    context = fakePluginContext({ root, noSandboxBackend: true })
+    await apply(context)
+    const pdf = Buffer.from('%PDF-1.7 confined')
+    const answer = await pairAndAnswer(context, () => ({
+      captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
+      contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
+      url: 'https://shop.test/a.pdf', sourceOrigin: 'https://shop.test', navigated: false, also: [],
+    }))
+    const pending = tool().execute({ tabId: 7, selector: 'a' }, exec())
+    await answer()
+    await assert.rejects(pending, /no sandbox backend is usable/u)
+    await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
+  })
+
   it('refuses to save under a read-only session file policy', async () => {
     context = fakePluginContext({ root, mode: 'read-only' })
     await apply(context)
