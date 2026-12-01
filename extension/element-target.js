@@ -73,6 +73,11 @@ export function selectElementTarget(candidates, { text, index, matchCount, trunc
 /** Why a scan stopped early, and what the caller can do about it. */
 function truncationMessage(label, kind, total, truncatedBy) {
   const unsure = ', so a unique target cannot be established. '
+  if (truncatedBy === 'budget') {
+    return 'Searching the page for the ' + label + ' ran out of time after '
+      + String(total) + ' match(es)' + unsure
+      + 'Use an XPath scoped to the part of the page that holds the target, or a CSS selector.'
+  }
   if (truncatedBy === 'scan') {
     return 'The page has too many elements to search for the ' + label + ' (the scan stopped after '
       + String(total) + ' match(es))' + unsure

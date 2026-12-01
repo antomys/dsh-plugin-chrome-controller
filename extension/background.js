@@ -855,13 +855,17 @@ const READ_TARGET_ELEMENT_FUNCTION = `function (position) {
  * the XPath/text node, scrolled into view and hit-tested. Returns the nodeId so
  * the action can check the same node again just before it acts.
  */
-async function resolveTargetPoint(target, params, mode) {
+async function resolveTargetPoint(target, params, mode, options = {}) {
   if (mode === 'selector') {
     const nodeId = await querySelectorNode(target, params.selector)
-    return { nodeId, ...await resolveNodeClickPoint(target, nodeId), result: { selector: params.selector } }
+    return { nodeId, ...await resolveNodeClickPoint(target, nodeId, options), result: { selector: params.selector } }
   }
   const resolved = await resolveElementTarget(params, target)
-  return { nodeId: resolved.nodeId, ...await resolveSelectedNodePoint(target, resolved.nodeId), result: resolved.result }
+  return {
+    nodeId: resolved.nodeId,
+    ...await resolveSelectedNodePoint(target, resolved.nodeId, options),
+    result: resolved.result,
+  }
 }
 
 /**
@@ -869,9 +873,9 @@ async function resolveTargetPoint(target, params, mode) {
  * the document while it was scrolled or measured, report a stale target rather
  * than a covered one, since what now sits at that point is a different element.
  */
-async function resolveSelectedNodePoint(target, nodeId) {
+async function resolveSelectedNodePoint(target, nodeId, options = {}) {
   try {
-    return await resolveNodeClickPoint(target, nodeId)
+    return await resolveNodeClickPoint(target, nodeId, options)
   } catch (error) {
     const connected = await callNodeFunction(target, nodeId, 'function () { return this.isConnected && this.ownerDocument === document }')
       .catch(() => false)
@@ -1011,43 +1015,92 @@ function collectTargetCandidates(query) {
   const MAX_SCANNED = 50_000
   const MAX_MATCHES = 10_000
   const MAX_CANDIDATES = 200
+  // The scan runs on the page's main thread, so it is bounded in wall clock as
+  // well as in work: a large or hostile page must not freeze the tab.
+  const SCAN_BUDGET_MS = 750
   const INTERACTIVE_SELECTOR = 'a, button, input[type="submit"], [role="button"]'
   const collapse = value => String(value ?? '').replace(/\s+/gu, ' ').trim()
   const renderedText = element => {
     const inner = element.innerText
-    return typeof inner === 'string' && inner !== '' ? inner : (element.textContent ?? '')
+    if (typeof inner === 'string' && inner !== '') return inner
+    // A button-like input has no inner text: its label is its value.
+    if (element.tagName === 'INPUT') {
+      const type = String(element.type ?? '').toLowerCase()
+      if (type === 'submit' || type === 'reset' || type === 'button') return element.value ?? ''
+    }
+    return element.textContent ?? ''
   }
-  // Why the list is partial, if it is: 'matches' (match limit reached),
-  // 'scan' (element scan limit reached before the whole page was read), or
-  // 'candidates' (more visible matches than the candidate list keeps).
+  const isVisible = element => {
+    const rect = element.getBoundingClientRect()
+    const style = getComputedStyle(element)
+    return {
+      rect,
+      visible: style.display !== 'none' && style.visibility !== 'hidden'
+        && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0
+        && element.getClientRects().length > 0,
+    }
+  }
+  // Why the list is partial, if it is: 'matches' (match limit), 'scan' (element
+  // scan limit), 'candidates' (enough visible matches) or 'budget' (wall clock).
   let truncatedBy
-  const resolveMatches = () => {
+  const startedAt = Date.now()
+  const outOfBudget = () => Date.now() - startedAt > SCAN_BUDGET_MS
+  const stopReason = (matchCount, scanned, found) => {
+    if (matchCount >= MAX_MATCHES) return 'matches'
+    if (scanned >= MAX_SCANNED) return 'scan'
+    if (found >= MAX_CANDIDATES) return 'candidates'
+    if (outOfBudget()) return 'budget'
+    return undefined
+  }
+  const visibleEntries = []
+  const hiddenEntries = []
+  let matchCount = 0
+  let scanned = 0
+  let matches
+  try {
     if (typeof query.xpath === 'string') {
       const result = document.evaluate(query.xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null)
-      const matches = []
+      matches = []
       for (let index = 0; index < result.snapshotLength; index++) {
-        if (matches.length >= MAX_MATCHES) {
-          truncatedBy = 'matches'
-          break
-        }
         const node = result.snapshotItem(index)
         if (node instanceof Element) matches.push(node)
       }
-      return matches
+    } else {
+      matches = Array.from(document.querySelectorAll('*'))
     }
-    const needle = collapse(query.text).toLowerCase()
-    const matches = []
-    let scanned = 0
-    for (const element of document.querySelectorAll('*')) {
-      if (matches.length >= MAX_MATCHES || scanned >= MAX_SCANNED) {
-        truncatedBy = matches.length >= MAX_MATCHES ? 'matches' : 'scan'
+  } catch {
+    return { error: typeof query.xpath === 'string' ? 'The XPath expression is invalid' : 'The page could not be searched' }
+  }
+  const needle = typeof query.text === 'string' ? collapse(query.text).toLowerCase() : undefined
+  // A needle without whitespace can only match within one run of characters,
+  // and innerText merely adds separators, so textContent is a safe fast filter.
+  const fastFilter = needle !== undefined && !/\s/u.test(needle)
+  for (const element of matches) {
+    scanned++
+    const why = stopReason(matchCount, scanned - 1, visibleEntries.length)
+    if (why !== undefined) {
+      truncatedBy = why
+      break
+    }
+    if (needle !== undefined) {
+      if (fastFilter && !collapse(element.textContent ?? '').toLowerCase().includes(needle)) continue
+      // A hidden wrapper's textContent still contains the text, so the rendered
+      // text decides the match.
+      if (!collapse(renderedText(element)).toLowerCase().includes(needle)) continue
+    }
+    matchCount++
+    const measured = isVisible(element)
+    if (measured.visible) {
+      if (visibleEntries.length < MAX_CANDIDATES) visibleEntries.push({ element, rect: measured.rect, visible: true })
+      else {
+        truncatedBy = 'candidates'
         break
       }
-      scanned++
-      if (collapse(renderedText(element)).toLowerCase().includes(needle)) matches.push(element)
+    } else if (hiddenEntries.length < MAX_CANDIDATES) {
+      hiddenEntries.push({ element, rect: measured.rect, visible: false })
     }
-    return matches
   }
+  if (truncatedBy === undefined && outOfBudget()) truncatedBy = 'budget'
   const absoluteXpath = element => {
     const parts = []
     for (let node = element; node !== null && node.nodeType === Node.ELEMENT_NODE; node = node.parentNode) {
@@ -1067,28 +1120,6 @@ function collectTargetCandidates(query) {
     let depth = 0
     for (let node = element.parentElement; node !== null; node = node.parentElement) depth++
     return depth
-  }
-  const matches = (() => {
-    try {
-      return resolveMatches()
-    } catch {
-      return null
-    }
-  })()
-  if (matches === null) return { error: 'The XPath expression is invalid' }
-  const visibleEntries = []
-  const hiddenEntries = []
-  for (const element of matches) {
-    const rect = element.getBoundingClientRect()
-    const style = getComputedStyle(element)
-    const visible = style.display !== 'none' && style.visibility !== 'hidden'
-      && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0
-      && element.getClientRects().length > 0
-    const entry = { element, rect, visible }
-    if (visible) {
-      if (visibleEntries.length < MAX_CANDIDATES) visibleEntries.push(entry)
-      else truncatedBy ??= 'candidates'
-    } else if (hiddenEntries.length < MAX_CANDIDATES) hiddenEntries.push(entry)
   }
   const visibleElements = visibleEntries.map(entry => entry.element)
   const describe = (entry, index) => {
@@ -1114,21 +1145,21 @@ function collectTargetCandidates(query) {
   return {
     candidates: entries.map(describe),
     elements: entries.map(entry => entry.element),
-    matchCount: matches.length,
+    matchCount,
     truncated: truncatedBy !== undefined,
     ...(truncatedBy === undefined ? {} : { truncatedBy }),
   }
 }
 
 /** Resolve the current visible click point of a particular DOM node. */
-async function resolveNodeClickPoint(target, nodeId) {
+async function resolveNodeClickPoint(target, nodeId, { allowDisabled = false } = {}) {
   const scrollInfo = await callNodeFunction(target, nodeId, SCROLL_TO_VIEW_FUNCTION)
   if (!isRecord(scrollInfo) || scrollInfo.visible !== true) {
     throw new Error('The selected element could not be brought into the viewport')
   }
   const info = await callNodeFunction(target, nodeId, CLICK_INFO_FUNCTION)
   if (!isRecord(info)) throw new Error('The selected element could not be inspected')
-  if (info.disabled === true) throw new Error('The selected element is disabled')
+  if (info.disabled === true && !allowDisabled) throw new Error('The selected element is disabled')
   if (info.pointerEvents === 'none') throw new Error('The selected element does not receive pointer events')
   const box = await debuggerCommand(target, 'DOM.getBoxModel', { nodeId })
   const quad = box?.model?.content ?? box?.model?.border
@@ -3511,7 +3542,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         let elementResult = {}
         let nodeId
         if (mode === 'xpath' || mode === 'text') {
-          const point = await resolveTargetPoint(target, params, mode)
+          // Same reachability checks as click (pointer events, viewport, hit
+          // test); a disabled control can still be hovered for its tooltip.
+          const point = await resolveTargetPoint(target, params, mode, { allowDisabled: true })
           ;({ nodeId, x, y } = point)
           elementResult = point.result
         } else if (hasSelector) {

@@ -18,7 +18,7 @@ async function browserWorkerSource() {
 }
 
 class FakeElement {
-  constructor(document, { tag = 'button', text = '', rect, interactive = true } = {}) {
+  constructor(document, { tag = 'button', text = '', rect, interactive = true, value = '' } = {}) {
     this.ownerDocument = document
     this.tagName = tag.toUpperCase()
     this.innerText = text
@@ -30,6 +30,7 @@ class FakeElement {
     this.children = []
     this.nodeType = 1
     this.disabled = false
+    this.value = value
   }
 
   get isConnected() { return this.ownerDocument.connected.has(this) }
@@ -43,7 +44,10 @@ class FakeElement {
   }
   getClientRects() { return [this.getBoundingClientRect()] }
   getAttribute() { return null }
-  matches(selector) { return selector === ':disabled' ? false : this.interactive }
+  matches(selector) {
+    if (selector === ':disabled') return this.disabled === true
+    return this.interactive
+  }
   closest() { return null }
   contains(other) { return other === this }
   getRootNode() { return this.ownerDocument }
@@ -95,10 +99,25 @@ function fakePage(rowCount = 3) {
       return addRow(row.innerText, row.rect.y, at)
     },
     addRow,
+    /** Add one control anywhere on the page, returning it. */
+    add(options) {
+      const element = new FakeElement(document, options)
+      element.parentElement = body
+      element.parentNode = body
+      body.children.push(element)
+      document.connected.add(element)
+      return element
+    },
   }
 }
 
-function fakeChrome(page, { onMouse, onCursor } = {}) {
+function fakeChrome(page, { onMouse, onCursor, clockSkewMs = 0 } = {}) {
+  // A clock that jumps on every read, to exercise the injected scan budget.
+  const RealDate = Date
+  class SkewedDate extends RealDate {
+    static now() { return RealDate.now() + (skew += clockSkewMs) }
+  }
+  let skew = 0
   const events = []
   const objects = new Map()
   const nodes = new Map()
@@ -112,11 +131,14 @@ function fakeChrome(page, { onMouse, onCursor } = {}) {
     return { objectId }
   }
   const pageContext = createContext({
+    // The injected scan reads Date.now(), so the fake clock must live here.
+    Date: SkewedDate,
     document: page.document,
     window: { innerWidth: 800, innerHeight: 600 },
     getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto' }),
     XPathResult: { ORDERED_NODE_SNAPSHOT_TYPE: 7, FIRST_ORDERED_NODE_TYPE: 9 },
     Element: FakeElement,
+    HTMLInputElement: class extends FakeElement {},
     Node: { ELEMENT_NODE: 1 },
     ShadowRoot: class {},
   })
@@ -162,11 +184,12 @@ function fakeChrome(page, { onMouse, onCursor } = {}) {
   return { debuggerApi, events, onCursor }
 }
 
-async function workerFor(page, options) {
+async function workerFor(page, options = {}) {
   const chrome = fakeChrome(page, options)
   const context = createContext({
     SENSITIVE_QUERY_KEY, MAX_TEXT_CHARS, MAX_XPATH_CHARS, normalizeText, selectElementTarget,
     AbortController, AbortSignal, URL, performance, setTimeout, clearTimeout, DOMAIN_FILTER_KEY, compileDomainFilter,
+    Date: options.clockSkewMs ? class extends Date { static now() { return base + (skew += options.clockSkewMs) } } : Date,
     chrome: {
       storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
       tabs: { async get() { return { id: 42, url: 'https://shop.test/' } }, async sendMessage() { throw new Error('no overlay') } },
@@ -255,7 +278,39 @@ describe('XPath and text targets keep the selected element', () => {
   })
 })
 
+const base = Date.now()
+let skew = 0
+
 describe('XPath and text scans that hit a limit', () => {
+  it('matches a submit input by its value, which has no inner text', async () => {
+    const page = fakePage(0)
+    const submit = page.add({ tag: 'input', text: '', rect: { x: 100, y: 50, width: 200, height: 40 }, value: 'Download invoice' })
+    submit.type = 'submit'
+    const worker = await workerFor(page)
+    const result = await worker.run('page.click', { text: 'Download invoice' })
+    assert.equal(result.clicked, true)
+    assert.deepEqual([Math.round(result.x), Math.round(result.y)], [200, 70])
+  })
+
+  it('hovers a disabled control but never clicks it', async () => {
+    const page = fakePage(0)
+    const control = page.add({ tag: 'button', text: 'Send', rect: { x: 100, y: 50, width: 120, height: 40 } })
+    control.disabled = true
+    const worker = await workerFor(page)
+    await assert.rejects(worker.run('page.click', { text: 'Send' }), /The selected element is disabled/u)
+    const hovered = await worker.run('page.mouseMove', { text: 'Send' })
+    assert.equal(hovered.moved, true)
+    assert.deepEqual([Math.round(hovered.x), Math.round(hovered.y)], [160, 70])
+  })
+
+  it('stops a scan that runs out of time and asks for a narrower target', async () => {
+    const page = fakePage()
+    const worker = await workerFor(page, { clockSkewMs: 5_000 })
+    await assert.rejects(worker.run('page.click', { text: 'Download 1' }),
+      /ran out of time.*scoped to the part of the page.*CSS selector/u)
+    assert.deepEqual(worker.events, [])
+  })
+
   it('asks for a narrower target instead of trusting a partial visible list', async () => {
     const page = fakePage(0)
     for (let index = 0; index < 205; index++) page.addRow('Item ' + String(index), 10 + index)
