@@ -339,7 +339,7 @@ const CAPTURE_FUNCTION_NAMES = [
   'networkResponseDisposition', 'captureOwnsDownload', 'captureOwnsTab', 'takeCaptureClaim', 'addCaptureClaim',
   'captureClaimKey', 'discardChromeDownload', 'readCaptureCleanups', 'writeCaptureCleanups', 'takeCaptureCleanup',
   'expireCaptureCleanups',
-  'resumeChromeDownload', 'chromeDownloadBytes', 'removeCompletedChromeDownload', 'closeCaptureDownloadTab', 'recordCaptureDownloadCandidate', 'createCaptureDownloadState',
+  'resumeChromeDownload', 'chromeDownloadBytes', 'closeCaptureDownloadTab', 'recordCaptureDownloadCandidate', 'createCaptureDownloadState',
   'confirmCaptureDownloads', 'confirmCaptureTab', 'claimCaptureDownload', 'settleCaptureDownloads',
   'markAmbiguousCaptureDownloads', 'holdCaptureDownloads', 'finishCaptureDownload',
   'loadCaptureDownloadResponseBody', 'armCaptureDownloadSources', 'disarmCaptureDownloadSources',
@@ -710,6 +710,21 @@ describe('capture download orchestration', () => {
     assert.deepEqual(environment.calls.removedFiles, [83])
     assert.deepEqual(environment.calls.erased, [83])
     assert.deepEqual(environment.calls.resumed, [])
+  })
+
+  it('removes the file of a download that was paused but completed before the save', async () => {
+    // A pause that reports success does not stop a page-built file from
+    // finishing. Cancelling it then does nothing, and erasing the entry alone
+    // would leave the PDF in the Downloads folder.
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({ id: 87, url: 'https://shop.test/api/x', mime: 'application/pdf' }),
+    })
+    environment.downloadStates = { 87: 'complete' }
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: 1 })
+    assert.deepEqual(environment.calls.removedFiles, [87])
+    assert.deepEqual(environment.calls.cancelled, [], 'a completed download cannot be cancelled')
+    assert.deepEqual(environment.calls.erased, [87])
   })
 
   it('never removes a completed download when the save fails', async () => {

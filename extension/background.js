@@ -8556,9 +8556,24 @@ function captureSuggestedFileName(value) {
   return name === '' ? undefined : name
 }
 
-/** Cancel and erase one Chrome download whose file the workspace already holds. */
+/**
+ * Remove one Chrome download whose file the workspace already holds.
+ *
+ * A download still running is cancelled. One that already finished cannot be
+ * cancelled: erasing its entry drops it from Chrome's list but leaves the file
+ * in the Downloads folder, so its file is deleted instead.
+ */
 async function discardChromeDownload(id) {
-  try { await chrome.downloads.cancel(id) } catch {}
+  let state
+  try {
+    const [item] = await chrome.downloads.search({ id })
+    state = item?.state
+  } catch {}
+  if (state === 'complete') {
+    try { await chrome.downloads.removeFile(id) } catch {}
+  } else {
+    try { await chrome.downloads.cancel(id) } catch {}
+  }
   try { await chrome.downloads.erase({ id }) } catch {}
 }
 
@@ -8887,21 +8902,10 @@ async function settleCaptureDownloads(owned, savedUrl, savedBytes) {
       }
     }
   }
-  if (match !== undefined && match[1].completed === true) await removeCompletedChromeDownload(match[0])
-  for (const [id] of paused) {
+  for (const [id, entry] of tracked) {
     if (match !== undefined && id === match[0]) await discardChromeDownload(id)
-    else await resumeChromeDownload(id)
+    else if (entry.completed !== true) await resumeChromeDownload(id)
   }
-}
-
-/**
- * Remove a download that completed before it could be paused, once the
- * workspace holds that same file: delete the duplicate from disk, then drop it
- * from Chrome's list.
- */
-async function removeCompletedChromeDownload(id) {
-  try { await chrome.downloads.removeFile(id) } catch {}
-  try { await chrome.downloads.erase({ id }) } catch {}
 }
 
 /** The size Chrome reports for one download, when it knows it. */
