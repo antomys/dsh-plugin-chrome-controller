@@ -9,16 +9,37 @@
  * A candidate is `{ via, url, contentType, mimeType, bytes, observedAt }`:
  * `via` names the source, `url` is the observed URL when there is one (never
  * returned to the model), and the content type is known for blobs, network
- * responses, and downloads with a sniffed type. `accept` is a list of MIME
- * types (matched as a prefix, ignoring parameters) or extensions such as
- * ".zip" (matched as the end of the URL path's file name); without it, a file
- * is accepted unless it is an HTML page, JSON, or JavaScript.
+ * responses, and downloads with a sniffed type. A download or anchor can also
+ * carry `filename`/`suggestedFileName`, which names the file when the URL does
+ * not (a blob: URL ends in a UUID). `accept` is a list of MIME types (matched as
+ * a prefix, ignoring parameters) or extensions such as ".zip" (matched as the
+ * end of the candidate's file name); without it, a file is accepted unless it
+ * is an HTML page, JSON, or JavaScript.
  */
 
 /** A content type without its parameters, lowercased, for comparison. */
 function baseMimeType(value) {
   return String(value ?? '').split(';')[0].trim().toLowerCase()
 }
+
+/**
+ * The content types that are never the file a download button produces: a web
+ * page, JSON, or script. Exported as data so the page-world spy can apply the
+ * one shipped rule instead of keeping a second copy that drifts.
+ */
+export const REJECTED_MIME_TYPES = Object.freeze([
+  'text/html', 'application/xhtml+xml',
+  'application/json', 'text/json',
+  'application/javascript', 'text/javascript', 'application/x-javascript',
+  'application/ecmascript', 'text/ecmascript', 'application/x-ecmascript',
+])
+export const REJECTED_MIME_SUFFIXES = Object.freeze(['+json'])
+
+/** The injected form of the rejection rule: plain data, safe for a page world. */
+export const CAPTURE_MIME_POLICY = Object.freeze({
+  types: REJECTED_MIME_TYPES,
+  suffixes: REJECTED_MIME_SUFFIXES,
+})
 
 /**
  * Whether a content type is a web page or code, which is never the file a
@@ -28,16 +49,18 @@ function baseMimeType(value) {
 export function isRejectedMimeType(contentType) {
   const mime = baseMimeType(contentType)
   if (mime === '') return false
-  if (mime === 'text/html' || mime === 'application/xhtml+xml') return true
-  if (mime === 'application/json' || mime === 'text/json' || mime.endsWith('+json')) return true
-  return mime === 'application/javascript' || mime === 'text/javascript'
-    || mime === 'application/x-javascript' || mime === 'application/ecmascript'
-    || mime === 'text/ecmascript' || mime === 'application/x-ecmascript'
+  return REJECTED_MIME_TYPES.includes(mime) || REJECTED_MIME_SUFFIXES.some(suffix => mime.endsWith(suffix))
 }
 
 /** The last path segment of a candidate's URL, decoded, or "" when there is none. */
 export function candidateFileName(candidate) {
-  if (typeof candidate?.filename === 'string' && candidate.filename !== '') return candidate.filename
+  // A download names its file, and an anchor's download attribute or a
+  // Content-Disposition header can name a file whose URL has no useful segment
+  // (a blob: URL ends in a UUID). Those names are what an extension entry in
+  // `accept` must be matched against.
+  for (const name of [candidate?.filename, candidate?.suggestedFileName]) {
+    if (typeof name === 'string' && name !== '') return name
+  }
   if (typeof candidate?.url !== 'string' || candidate.url === '') return ''
   try {
     const url = new URL(candidate.url)

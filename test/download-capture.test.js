@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { describe, it } from 'node:test'
-import { matchesAccept, requireAcceptList, selectDownloadCandidate } from '../extension/download-capture.js'
+import {
+  CAPTURE_MIME_POLICY, isRejectedMimeType, matchesAccept, requireAcceptList, selectDownloadCandidate,
+} from '../extension/download-capture.js'
 
 /** One recorded capture candidate, as the extension's four sources describe it. */
 function candidate(overrides = {}) {
@@ -46,6 +48,28 @@ describe('matchesAccept', () => {
     assert.equal(matchesAccept(candidate({ contentType: '', url: 'https://shop.test/a/invoice.pdf' }), ['.zip']), false)
     // A blob: URL's last path segment is a random UUID, not a file name.
     assert.equal(matchesAccept(candidate({ contentType: 'application/octet-stream', url: 'blob:https://shop.test/3f1c2b7e' }), ['.pdf']), false)
+  })
+
+  it('matches an extension against the name a download or anchor suggested', () => {
+    // A page that builds the file from fetched bytes downloads a blob: whose
+    // only name is the anchor's download attribute.
+    assert.equal(matchesAccept(candidate({
+      contentType: 'application/octet-stream',
+      url: 'blob:https://shop.test/3f1c2b7e',
+      suggestedFileName: 'invoice.zip',
+    }), ['.zip']), true)
+    assert.equal(matchesAccept(candidate({
+      contentType: 'application/octet-stream',
+      url: 'blob:https://shop.test/3f1c2b7e',
+      suggestedFileName: 'invoice.zip',
+    }), ['.pdf']), false)
+    // An explicit `filename` (what claimCaptureDownload passes Chrome's name as)
+    // wins over the URL as well.
+    assert.equal(matchesAccept(candidate({
+      contentType: 'application/octet-stream',
+      url: 'https://shop.test/download?id=7',
+      filename: 'report.zip',
+    }), ['.zip']), true)
   })
 
   it('needs a known content type to accept by MIME only', () => {
@@ -149,6 +173,36 @@ function extractFunction(name) {
   return found[0]
 }
 
+describe('captureDispositionFileName', () => {
+  // The parser feeds the accept gate and the selection rule, so its RFC 5987
+  // handling is exercised directly rather than only through a fixture.
+  const parse = new Function(
+    extractFunction('captureSuggestedFileName') + extractFunction('captureDispositionFileName')
+    + '\nreturn captureDispositionFileName')()
+  it('reads the plain quoted and unquoted filename parameter', () => {
+    assert.equal(parse('attachment; filename="invoice.zip"'), 'invoice.zip')
+    assert.equal(parse('attachment; filename=invoice.zip'), 'invoice.zip')
+    assert.equal(parse('attachment; filename="invoice copy.zip"'), 'invoice copy.zip')
+    assert.equal(parse('attachment; filename="C:\\Users\\me\\Downloads\\tax.pdf"'), 'tax.pdf')
+    assert.equal(parse('inline'), undefined)
+    assert.equal(parse(''), undefined)
+    assert.equal(parse(undefined), undefined)
+  })
+
+  it('decodes an RFC 5987 filename* instead of leaving it empty', () => {
+    assert.equal(parse("attachment; filename*=UTF-8''invoice.zip"), 'invoice.zip')
+    assert.equal(parse("attachment; filename*=utf-8''r%C3%A9sum%C3%A9.pdf"), 'résumé.pdf')
+    assert.equal(parse("attachment; filename*=utf-8'en'r%C3%A9sum%C3%A9.pdf"), 'résumé.pdf')
+    assert.equal(parse("attachment; filename*=UTF-8''invoice%20copy.zip"), 'invoice copy.zip')
+  })
+
+  it('falls back to the plain filename when filename* names nothing', () => {
+    // An empty extended value must not win the ?? chain and hide a valid name.
+    assert.equal(parse("attachment; filename*=UTF-8''; filename=\"invoice copy.zip\""), 'invoice copy.zip')
+    assert.equal(parse("attachment; filename*=UTF-8''; filename=fallback.pdf"), 'fallback.pdf')
+  })
+})
+
 function loadCaptureSpy() {
   let nextBlob = 0
   const url = { createObjectURL: () => 'blob:https://shop.test/' + String(++nextBlob) }
@@ -189,8 +243,15 @@ function loadCaptureSpy() {
     extractFunction('uninstallCaptureDownloadSpy'),
     'return { installCaptureDownloadSpy, readCaptureDownloadSpy, readCaptureDownloadResponseBytes, uninstallCaptureDownloadSpy }',
   ].join('\n')
-  const api = new Function('URL', 'HTMLAnchorElement', 'Blob', 'globalThis', body)(url, HTMLAnchorElement, Blob, page)
-  return { ...api, url, HTMLAnchorElement, Blob, page, pageFetch, FakeXhr }
+  const api = new Function('URL', 'HTMLAnchorElement', 'Blob', 'globalThis', 'CAPTURE_MIME_POLICY', body)(
+    url, HTMLAnchorElement, Blob, page, CAPTURE_MIME_POLICY)
+  return {
+    ...api,
+    // Every spy in this suite installs with the shipped policy, as background.js
+    // does, unless a test is deliberately exercising another one.
+    installCaptureDownloadSpy: (accept, policy = CAPTURE_MIME_POLICY) => api.installCaptureDownloadSpy(accept, policy),
+    url, HTMLAnchorElement, Blob, page, pageFetch, FakeXhr,
+  }
 }
 
 function downloadAnchor(HTMLAnchorElement, href, download = 'invoice.pdf') {
@@ -304,6 +365,42 @@ describe('capture download spy', () => {
     htmlSpy.uninstallCaptureDownloadSpy()
   })
 
+  it('applies the shipped rejection policy, never a page-world copy', async () => {
+    // The page-world spy cannot import download-capture.js, so the policy is
+    // injected as data. This table pins every decision to isRejectedMimeType,
+    // which a second hand-written predicate here would silently drift from.
+    const table = [
+      'application/pdf', 'text/html', 'application/xhtml+xml', 'text/css',
+      'application/json', 'application/problem+json', 'text/json',
+      'application/javascript', 'text/javascript', 'application/x-javascript',
+      'application/ecmascript', 'text/ecmascript', 'application/x-ecmascript',
+      'text/x-javascript', 'application/vnd.javascript', 'application/octet-stream', '',
+      'text/html; charset=utf-8', 'Application/PDF',
+    ]
+    const spy = loadCaptureSpy()
+    let currentMime = ''
+    spy.page.fetch = async () => ({
+      ok: true,
+      type: 'basic',
+      url: 'https://shop.test/file',
+      headers: { get: name => (name.toLowerCase() === 'content-type' ? currentMime : null) },
+      clone: () => ({ arrayBuffer: async () => new Uint8Array([1]).buffer }),
+    })
+    spy.installCaptureDownloadSpy()
+    const decisions = []
+    for (const mime of table) {
+      currentMime = mime
+      const before = spy.readCaptureDownloadSpy().responses.length
+      await spy.page.fetch('https://shop.test/file', {})
+      await new Promise(resolve => setTimeout(resolve, 0))
+      decisions.push([mime, spy.readCaptureDownloadSpy().responses.length > before])
+    }
+    spy.uninstallCaptureDownloadSpy()
+    for (const [mime, recorded] of decisions) {
+      assert.equal(recorded, !isRejectedMimeType(mime), 'spy decision for ' + JSON.stringify(mime))
+    }
+  })
+
   it('restores both originals and is safe to install twice', () => {
     const spy = loadCaptureSpy()
     const originalCreate = spy.url.createObjectURL
@@ -337,7 +434,7 @@ describe('capture download wiring', () => {
       "chrome.downloads.onCreated.addListener(state.onDownloadCreated)",
       'chrome.tabs.onCreated?.addListener(state.onTabCreated)',
       'chrome.tabs.onUpdated?.addListener(state.onTabUpdated)',
-      'runInFrame(state.tabId, 0, installCaptureDownloadSpy, [], \'MAIN\')',
+      'runInFrame(state.tabId, 0, installCaptureDownloadSpy, [state.accept ?? null, CAPTURE_MIME_POLICY], \'MAIN\')',
       'runInFrame(state.tabId, 0, readCaptureDownloadSpy, [], \'MAIN\')',
       'runInFrame(state.tabId, 0, uninstallCaptureDownloadSpy, [], \'MAIN\')',
       "await debuggerCommand(target, 'Network.enable'",
@@ -358,9 +455,11 @@ const CAPTURE_FUNCTION_NAMES = [
   'installCaptureDownloadSpy', 'readCaptureDownloadSpy', 'uninstallCaptureDownloadSpy',
   'encodeBase64Bytes', 'base64ByteLength', 'requireCaptureAccept',
   'captureCandidateUrl', 'captureSourceOrigin', 'captureSuggestedFileName', 'networkResponseContentType',
-  'networkResponseDisposition', 'captureOwnsDownload', 'captureOwnsTab', 'capturePopupUrl', 'takeCaptureClaim', 'addCaptureClaim',
-  'captureClaimKey', 'discardChromeDownload', 'readCaptureCleanups', 'writeCaptureCleanups',
-  'withCaptureCleanups', 'recordCaptureCleanup', 'settleCaptureCleanup', 'expireCaptureCleanups',
+  'networkResponseDisposition', 'captureDispositionFileName', 'captureOwnsDownload', 'captureOwnsTab',
+  'captureTabHasClaim', 'capturePopupUrl', 'captureOwnsChosenBytes', 'takeCaptureClaim', 'addCaptureClaim',
+  'captureClaimKey', 'captureCleanupUrl', 'ensureTrustedLocalStorage', 'discardChromeDownload',
+  'readCaptureCleanups', 'writeCaptureCleanups', 'armCaptureCleanupAlarm', 'ensureCaptureCleanupAlarm',
+  'withCaptureCleanups', 'recordCaptureCleanup', 'persistCaptureDownloadEntry', 'settleCaptureCleanup', 'expireCaptureCleanups',
   'resumeChromeDownload', 'chromeDownloadBytes', 'closeCaptureDownloadTab', 'recordCaptureDownloadCandidate', 'createCaptureDownloadState',
   'confirmCaptureDownloads', 'confirmCaptureTab', 'claimCaptureDownload', 'settleCaptureDownloads',
   'markAmbiguousCaptureDownloads', 'holdCaptureDownloads', 'finishCaptureDownload',
@@ -393,6 +492,7 @@ const CAPTURE_CONSTANTS = SHIPPED_CAPTURE_CONSTANTS.map(name =>
   'const ' + name + ' = ' + (TIMING_OVERRIDES[name] ?? shippedConstant(name)))
 // Module-level state the extracted functions share.
 CAPTURE_CONSTANTS.push('let captureCleanupChain = Promise.resolve()')
+CAPTURE_CONSTANTS.push('let trustedStorageTask')
 
 function extractCaptureFunction(name) {
   // \r?\n so a checkout with CRLF line endings still extracts the function.
@@ -411,12 +511,12 @@ function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClic
   const body = [
     ...constants,
     ...CAPTURE_FUNCTION_NAMES.map(extractCaptureFunction),
-    'return { captureDownload, finishCaptureDownload, expireCaptureCleanups }',
+    'return { captureDownload, finishCaptureDownload, expireCaptureCleanups, ensureCaptureCleanupAlarm }',
   ].join('\n')
   return new Function(
     'chrome', 'withDebugger', 'requireTabId', 'requireClickTarget', 'resolveClickPoint',
     'visualCursorMove', 'dispatchClickAt', 'runInFrame', 'isRecord', 'delay', 'debuggerCommand',
-    'matchesAccept', 'selectDownloadCandidate', 'requireAcceptList', 'fetchFileAsBase64', body,
+    'matchesAccept', 'selectDownloadCandidate', 'requireAcceptList', 'fetchFileAsBase64', 'CAPTURE_MIME_POLICY', body,
   )(
     chrome,
     async (_tabId, operation) => operation({ tabId: 7 }),
@@ -434,6 +534,7 @@ function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClic
     requireAcceptList,
     // The real injection is never run here: runInFrame recognizes this marker name.
     async function fetchFileAsBase64() { return undefined },
+    CAPTURE_MIME_POLICY,
   )
 }
 
@@ -451,24 +552,36 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
     byteBudget,
   }
   const session = new Map()
+  const local = new Map()
   const alarms = new Map()
   environment.session = session
+  environment.local = local
   environment.alarms = alarms
+  // The cleanup store is chrome.storage.local: it must survive a browser
+  // restart and an extension reload, which clear session storage and alarms.
+  const makeStore = map => ({
+    async get(key) {
+      // A slow store widens the read-modify-write window, so an
+      // unserialized writer would lose a concurrent update.
+      if (environment.slowSession) await new Promise(resolve => setTimeout(resolve, 5))
+      environment.storeOrder?.push('get')
+      return map.has(key) ? { [key]: structuredClone(map.get(key)) } : {}
+    },
+    async set(values) {
+      if (environment.slowSession) await new Promise(resolve => setTimeout(resolve, 5))
+      environment.storeOrder?.push('set')
+      for (const [key, value] of Object.entries(values)) map.set(key, structuredClone(value))
+    },
+    async remove(key) {
+      environment.storeOrder?.push('remove')
+      map.delete(key)
+    },
+  })
   const chrome = {
     storage: {
-      session: {
-        async get(key) {
-          // A slow store widens the read-modify-write window, so an
-          // unserialized writer would lose a concurrent update.
-          if (environment.slowSession) await new Promise(resolve => setTimeout(resolve, 5))
-          return session.has(key) ? { [key]: structuredClone(session.get(key)) } : {}
-        },
-        async set(values) {
-          if (environment.slowSession) await new Promise(resolve => setTimeout(resolve, 5))
-          for (const [key, value] of Object.entries(values)) session.set(key, structuredClone(value))
-        },
-        async remove(key) { session.delete(key) },
-      },
+      session: makeStore(session),
+      // The cleanup store restricts content-script access before its first read.
+      local: { ...makeStore(local), async setAccessLevel() {} },
     },
     alarms: {
       async create(name, info) { alarms.set(name, info) },
@@ -480,11 +593,24 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
         removeListener(listener) { listeners.downloads.delete(listener) },
       },
       async cancel(id) { calls.cancelled.push(id) },
-      async erase({ id }) { calls.erased.push(id) },
-      async search({ id }) {
-        return [{ id, totalBytes: environment.downloadSizes?.[id] ?? 0, state: environment.downloadStates?.[id] ?? 'in_progress' }]
+      async erase({ id }) {
+        if (environment.eraseFails) throw new Error('erase failed')
+        calls.erased.push(id)
       },
-      async removeFile(id) { calls.removedFiles.push(id) },
+      async search({ id }) {
+        return [{
+          id,
+          totalBytes: environment.downloadSizes?.[id] ?? 0,
+          // Chrome reports fileSize and totalBytes from the same download
+          // total, so the fixtures default fileSize to the size the test set.
+          fileSize: environment.downloadFileSizes?.[id] ?? environment.downloadSizes?.[id] ?? 0,
+          state: environment.downloadStates?.[id] ?? 'in_progress',
+        }]
+      },
+      async removeFile(id) {
+        if (environment.removeFileFails) throw new Error('File is busy')
+        calls.removedFiles.push(id)
+      },
       async pause(id) {
         environment.beforePause?.(id)
         if (environment.pauseFails) throw new Error('Download must be in progress')
@@ -620,8 +746,9 @@ describe('capture download orchestration', () => {
       click: env => env.tabDownload({ id: 16, url: 'https://shop.test/invoices/16.pdf', mime: 'application/pdf' }),
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
-    // The deadline is held in session storage with an alarm, so it survives a
-    // service worker restart; the alarm handler resumes overdue downloads.
+    // The deadline is held in storage.local with an alarm, so it survives a
+    // service-worker restart, a browser restart, and an extension reload; the
+    // alarm handler resumes overdue downloads.
     assert.ok(environment.alarms.has('dsh-capture-download-cleanup'))
     await environment.api.expireCaptureCleanups(Date.now())
     assert.deepEqual(environment.calls.resumed, [])
@@ -633,6 +760,57 @@ describe('capture download orchestration', () => {
     assert.equal(late.settled, false)
     assert.match(late.reason, /already settled/u)
     assert.deepEqual(environment.calls.erased, [])
+  })
+
+  it('resumes a download stranded by a restart from the cleanup store', async () => {
+    // The worker wrote the record before pausing and died before it could
+    // settle. A later worker reads the record from storage.local and resumes
+    // every non-completed entry, with no in-memory state at all.
+    const environment = createCaptureEnvironment({ click: () => {} })
+    environment.local.set('dsh-capture-download-cleanups', {
+      'capture-lost': {
+        owned: [[201, { urls: ['https://shop.test/lost.pdf'] }]],
+        selectedUrl: 'https://shop.test/lost.pdf',
+        deadline: Date.now() - 1,
+      },
+    })
+    await environment.api.expireCaptureCleanups(Date.now())
+    assert.deepEqual(environment.calls.resumed, [201])
+    assert.deepEqual(environment.calls.erased, [])
+    assert.equal(environment.local.get('dsh-capture-download-cleanups'), undefined)
+  })
+
+  it('settles a save report against a record a previous worker left', async () => {
+    // The new worker has only the record: every entry the plugin reports on
+    // must be verified and settled like any other.
+    const environment = createCaptureEnvironment({ click: () => {} })
+    environment.local.set('dsh-capture-download-cleanups', {
+      'capture-restarted': {
+        owned: [
+          [211, { urls: ['https://shop.test/saved.pdf'] }],
+          [212, { urls: ['https://shop.test/other.pdf'] }],
+        ],
+        selectedUrl: 'https://shop.test/saved.pdf',
+        deadline: Date.now() + 60_000,
+      },
+    })
+    environment.downloadSizes = { 211: 400, 212: 900 }
+    const outcome = await environment.api.finishCaptureDownload({ captureId: 'capture-restarted', saved: true, bytes: 400 })
+    assert.deepEqual(environment.calls.erased, [211])
+    assert.deepEqual(environment.calls.resumed, [212])
+    assert.deepEqual(outcome, { settled: true, saved: true, removed: 1, leftInDownloads: 1 })
+  })
+
+  it('writes and re-arms the cleanup alarm from the store at startup', async () => {
+    // An extension reload clears the alarm, so the worker re-creates it from
+    // the earliest deadline left in storage.local.
+    const environment = createCaptureEnvironment({ click: () => {} })
+    environment.local.set('dsh-capture-download-cleanups', {
+      late: { owned: [], deadline: Date.now() + 90_000 },
+      early: { owned: [], deadline: Date.now() + 30_000 },
+    })
+    await environment.api.ensureCaptureCleanupAlarm()
+    assert.equal(environment.alarms.get('dsh-capture-download-cleanup').when, environment.local.get('dsh-capture-download-cleanups').early.deadline)
   })
 
   it('erases the download of a file that was saved from the page response, matched by size', async () => {
@@ -718,25 +896,32 @@ describe('capture download orchestration', () => {
   })
 
   it('never erases either download when another tab downloads the same URL at the same time', async () => {
-    // Both tabs export the same endpoint. The clicked tab reported one
-    // download, so exactly one item is claimed; the other stays untouched.
+    // Both tabs export the same endpoint and both items report the same size,
+    // so only the ambiguity guard can prevent the erase: deleting the claimed
+    // entry could delete the other tab's file, which the workspace never held.
     const url = 'https://shop.test/export?format=csv'
     const environment = createCaptureEnvironment({
       click: env => {
-        env.download({ id: 81, tabId: 8, url, mime: 'text/csv' })
+        env.download({ id: 81, tabId: 8, url, mime: 'text/csv', fileSize: 640 })
         env.debuggerEvent('Page.downloadWillBegin', { url }, 8)
-        env.tabDownload({ id: 82, url, mime: 'text/csv' })
+        env.tabDownload({ id: 82, url, mime: 'text/csv', fileSize: 640 })
       },
     })
+    environment.downloadSizes = { 81: 640, 82: 640 }
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#export', timeoutMs: 300 })
     // The file is still captured (its URL is fetched through the clicked tab).
     assert.equal(result.captured, true)
-    await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true })
+    // The saved byte count is supplied and the claimed download alone matches
+    // it, so only the ambiguity marker can stop the erase here.
+    const settled = await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: 640 })
     // Chrome gives no way to tell the two items apart, so neither is erased:
-    // the one briefly paused is resumed and both downloads complete.
+    // the one briefly paused is resumed and both downloads complete. The claim
+    // arrives with the second event, so it confirms the earlier-created item.
+    assert.deepEqual(environment.calls.paused, [81])
     assert.deepEqual(environment.calls.erased, [])
     assert.deepEqual(environment.calls.cancelled, [])
-    assert.deepEqual(environment.calls.resumed, environment.calls.paused)
+    assert.deepEqual(environment.calls.resumed, [81])
+    assert.deepEqual(settled, { settled: true, saved: true, removed: 0, leftInDownloads: 1 })
   })
 
   it('removes the duplicate of a saved file whose download completed before it could be paused', async () => {
@@ -824,18 +1009,170 @@ describe('capture download orchestration', () => {
     assert.deepEqual(settled, { settled: true, saved: true, removed: 0, leftInDownloads: 2 })
   })
 
+  it('removes nothing when another tracked download has no reported size', async () => {
+    // A download whose size Chrome cannot report could be the saved file, so a
+    // single same-size download is not unique enough to erase: the workspace
+    // might not hold the other one.
+    const bytes = Buffer.from('%PDF-1.7 unknown size')
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.debuggerEvent('Network.responseReceived', {
+          requestId: 'ru', type: 'XHR',
+          response: { url: 'https://shop.test/api/u', status: 200, mimeType: 'application/pdf', headers: {} },
+        })
+        env.debuggerEvent('Network.loadingFinished', { requestId: 'ru', encodedDataLength: bytes.length })
+        env.tabDownload({ id: 96, url: 'blob:https://shop.test/a', mime: 'application/pdf' })
+        env.tabDownload({ id: 97, url: 'blob:https://shop.test/b', mime: 'application/pdf' })
+      },
+    })
+    environment.responseBody({ body: bytes.toString('base64'), base64Encoded: true })
+    // 96 matches the saved count; 97's size is unknown to Chrome.
+    environment.downloadSizes = { 96: bytes.length }
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    const settled = await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: bytes.length })
+    assert.deepEqual(environment.calls.erased, [])
+    assert.deepEqual(environment.calls.removedFiles, [])
+    assert.deepEqual(environment.calls.resumed, [96, 97])
+    assert.deepEqual(settled, { settled: true, saved: true, removed: 0, leftInDownloads: 2 })
+  })
+
+  it('erases only the download at the saved URL when several share its size', async () => {
+    // The URL is the tiebreaker when two downloads report the saved byte count:
+    // without it the capture would have to keep both.
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.tabDownload({ id: 17, url: 'https://shop.test/a.pdf', mime: 'application/pdf' })
+        env.tabDownload({ id: 18, url: 'https://shop.test/b.pdf', mime: 'application/pdf' })
+      },
+    })
+    environment.downloadSizes = { 17: 100, 18: 100 }
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    assert.equal(result.url, 'https://shop.test/a.pdf')
+    const settled = await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: 100 })
+    assert.deepEqual(environment.calls.erased, [17])
+    assert.deepEqual(environment.calls.resumed, [18])
+    assert.deepEqual(settled, { settled: true, saved: true, removed: 1, leftInDownloads: 1 })
+  })
+
+  it('erases nothing when two same-size downloads both sit at the saved URL', async () => {
+    // Two clicks on the same export produce identical items; the URL cannot
+    // choose between them, so neither is removed.
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.tabDownload({ id: 27, url: 'https://shop.test/same.pdf', mime: 'application/pdf' })
+        env.tabDownload({ id: 28, url: 'https://shop.test/same.pdf', mime: 'application/pdf' })
+      },
+    })
+    environment.downloadSizes = { 27: 100, 28: 100 }
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    const settled = await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: 100 })
+    assert.deepEqual(environment.calls.erased, [])
+    assert.deepEqual(environment.calls.resumed, [27, 28])
+    assert.deepEqual(settled, { settled: true, saved: true, removed: 0, leftInDownloads: 2 })
+  })
+
+  it('compares the saved bytes with the size Chrome reports for the file', async () => {
+    // Chromium fills fileSize from the same download total as totalBytes, so
+    // this checks the size verification itself: fileSize is the only size
+    // consulted, and totalBytes is never allowed to authorize an erase.
+    const bytes = Buffer.from('%PDF-1.7 sized')
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({
+        id: 99, url: 'https://shop.test/report.csv', mime: 'application/pdf', fileSize: bytes.length,
+      }),
+    })
+    environment.downloadSizes = { 99: bytes.length + 40 }
+    environment.downloadFileSizes = { 99: bytes.length }
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    const settled = await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: bytes.length })
+    assert.deepEqual(environment.calls.erased, [99])
+    assert.deepEqual(settled, { settled: true, saved: true, removed: 1, leftInDownloads: 0 })
+  })
+
+  it('reports a copy it could not remove instead of claiming it cleaned up', async () => {
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({ id: 88, url: 'https://shop.test/locked.pdf', mime: 'application/pdf' }),
+    })
+    environment.downloadStates = { 88: 'complete' }
+    environment.downloadSizes = { 88: 320 }
+    environment.removeFileFails = true
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    const settled = await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: 320 })
+    assert.deepEqual(environment.calls.removedFiles, [])
+    assert.deepEqual(environment.calls.erased, [])
+    assert.deepEqual(settled, { settled: true, saved: true, removed: 0, leftInDownloads: 1 })
+  })
+
+  it('counts a removed file as removed even when Chrome fails to erase the list entry', async () => {
+    // removeFile succeeded, so the copy the workspace holds is gone; a failed
+    // erase only leaves a dead list entry and must not be reported as a file
+    // left in Downloads.
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({ id: 89, url: 'https://shop.test/gone.pdf', mime: 'application/pdf' }),
+    })
+    environment.downloadStates = { 89: 'complete' }
+    environment.downloadSizes = { 89: 320 }
+    environment.eraseFails = true
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    const settled = await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: 320 })
+    assert.deepEqual(environment.calls.removedFiles, [89])
+    assert.deepEqual(settled, { settled: true, saved: true, removed: 1, leftInDownloads: 0 })
+  })
+
+  it('never stores a download URL query string in the cleanup store', async () => {
+    // The store is on disk in the profile; a signed download URL's query can
+    // carry a token, so only its origin and path are persisted.
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({
+        id: 90, url: 'https://shop.test/dl?token=secret-123&expires=99', mime: 'application/pdf',
+      }),
+    })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    const stored = JSON.stringify(environment.local.get('dsh-capture-download-cleanups'))
+    assert.ok(!stored.includes('secret-123'), 'no token is written to storage.local')
+    assert.ok(!stored.includes('?token='), 'no query string is written to storage.local')
+    assert.ok(stored.includes('https://shop.test/dl'), 'the origin and path remain for the URL tiebreaker')
+    assert.equal(result.captured, true)
+  })
+
   it('records the capture before the first pause, so a restart can resume it', async () => {
     let recordedBeforePause
     const environment = createCaptureEnvironment({
       click: env => env.tabDownload({ id: 98, url: 'https://shop.test/r.pdf', mime: 'application/pdf' }),
     })
     environment.beforePause = () => {
-      const stored = environment.session.get('dsh-capture-download-cleanups') ?? {}
+      const stored = environment.local.get('dsh-capture-download-cleanups') ?? {}
       recordedBeforePause = Object.values(stored).some(entry => entry.owned.some(([id]) => id === 98))
     }
-    await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
     assert.equal(recordedBeforePause, true)
     assert.ok(environment.alarms.has('dsh-capture-download-cleanup'))
+    // After the capture the record still exists for the pending save, with the
+    // deadline the alarm uses and only the fields settlement reads.
+    const stored = environment.local.get('dsh-capture-download-cleanups')
+    const record = stored[result.captureId]
+    assert.ok(record !== undefined)
+    assert.ok(record.deadline > Date.now())
+    const owned = record.owned.find(([id]) => id === 98)
+    assert.ok(owned !== undefined)
+    assert.equal('paused' in owned[1], false)
+    assert.equal('bytes' in owned[1], false)
+  })
+
+  it('persists a completed download when the pause reports failure', async () => {
+    // The page's file finished before it could be paused. A restarting worker
+    // must know it is complete, or it would try to resume a finished download.
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({ id: 99, url: 'https://shop.test/fast.pdf', mime: 'application/pdf' }),
+    })
+    environment.pauseFails = true
+    environment.downloadStates = { 99: 'complete' }
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    // Disarming awaited the pending pause (and its completion rewrite), so the
+    // record is already settled at this point.
+    const record = environment.local.get('dsh-capture-download-cleanups')?.[result.captureId]
+    const owned = record?.owned.find(([id]) => id === 99)
+    assert.deepEqual(owned?.[1], { urls: ['https://shop.test/fast.pdf'], completed: true })
   })
 
   it('drops the record only after settling, and serializes concurrent updates', async () => {
@@ -847,12 +1184,12 @@ describe('capture download orchestration', () => {
     // downloads are settled, so it must still be in storage at that moment.
     let recordDuringSettle
     first.beforeResume = () => {
-      recordDuringSettle = firstResult.captureId in (first.session.get('dsh-capture-download-cleanups') ?? {})
+      recordDuringSettle = firstResult.captureId in (first.local.get('dsh-capture-download-cleanups') ?? {})
     }
     await first.api.finishCaptureDownload({ captureId: firstResult.captureId, saved: false })
     assert.equal(recordDuringSettle, true, 'the record outlives the settle step')
     assert.deepEqual(first.calls.resumed, [101])
-    assert.deepEqual(first.session.get('dsh-capture-download-cleanups'), undefined, 'and is dropped after it')
+    assert.deepEqual(first.local.get('dsh-capture-download-cleanups'), undefined, 'and is dropped after it')
 
     // Two captures racing to write the store both survive.
     const env = createCaptureEnvironment({
@@ -862,11 +1199,20 @@ describe('capture download orchestration', () => {
       },
     })
     env.slowSession = true
+    // Every read-modify-write must run on the one chain: if a second capture
+    // reads the store before the first capture's write finished, one update is
+    // lost. Recording the order makes an unserialized implementation fail
+    // deterministically instead of only widening the race.
+    env.storeOrder = []
     const [a, b] = await Promise.all([
       env.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 }),
       env.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 }),
     ])
-    const ids = Object.keys(env.session.get('dsh-capture-download-cleanups') ?? {})
+    const firstSet = env.storeOrder.indexOf('set')
+    const secondRead = env.storeOrder.indexOf('get', env.storeOrder.indexOf('get') + 1)
+    assert.notEqual(firstSet, -1, 'the record was written')
+    assert.ok(secondRead === -1 || secondRead > firstSet, 'a later read-modify-write starts after the previous write')
+    const ids = Object.keys(env.local.get('dsh-capture-download-cleanups') ?? {})
     assert.ok(ids.includes(a.captureId) && ids.includes(b.captureId), 'neither concurrent record is lost')
   })
 
@@ -935,9 +1281,12 @@ describe('capture download orchestration', () => {
     environment.pauseFails = true
     environment.downloadStates = { 84: 'complete' }
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
-    await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: false })
+    const settled = await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: false })
     assert.deepEqual(environment.calls.removedFiles, [])
     assert.deepEqual(environment.calls.erased, [])
+    assert.deepEqual(environment.calls.resumed, [], 'a completed download is not resumed')
+    // The copy is still in Downloads even though nothing was touched.
+    assert.deepEqual(settled, { settled: true, saved: false, removed: 0, leftInDownloads: 1 })
   })
 
   it('never removes a completed download of a different file than the one saved', async () => {
@@ -1025,6 +1374,69 @@ describe('capture download orchestration', () => {
     assert.ok(environment.calls.commands.includes('Network.getResponseBody'))
   })
 
+  it('accepts a response by the filename its Content-Disposition declares', async () => {
+    // The endpoint has no extension in its URL, so only the declared filename
+    // can satisfy accept: ['.zip']. The gate and the later selection must use
+    // the same name, or the body is read and then silently rejected.
+    const bytes = Buffer.from('PK\u0003\u0004 declared zip')
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.debuggerEvent('Network.responseReceived', {
+          requestId: 'zip',
+          type: 'XHR',
+          response: {
+            url: 'https://shop.test/api/download?id=42',
+            status: 200,
+            mimeType: 'application/octet-stream',
+            headers: {
+              'content-type': 'application/octet-stream',
+              'content-disposition': "attachment; filename*=UTF-8''invoice.zip",
+            },
+          },
+        })
+        env.debuggerEvent('Network.loadingFinished', { requestId: 'zip', encodedDataLength: bytes.length })
+      },
+    })
+    environment.responseBody({ body: bytes.toString('base64'), base64Encoded: true })
+    const result = await environment.api.captureDownload({
+      tabId: 7,
+      selector: '#download',
+      timeoutMs: 300,
+      accept: ['.zip'],
+    })
+    assert.equal(result.captured, true)
+    assert.equal(result.via, 'response')
+    assert.equal(result.suggestedFileName, 'invoice.zip')
+    assert.equal(result.sourceOrigin, 'https://shop.test')
+  })
+
+  it('fails closed when an HTML response declares a name accept does not match', async () => {
+    // The gate must use the declared name for an extension accept, so a name
+    // that does not match keeps the body unread instead of spending the budget.
+    const html = Buffer.from('<html>sign in</html>')
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.debuggerEvent('Network.responseReceived', {
+          requestId: 'page',
+          type: 'XHR',
+          response: {
+            url: 'https://shop.test/api/download?id=43',
+            status: 200,
+            mimeType: 'text/html',
+            headers: { 'content-type': 'text/html', 'content-disposition': 'attachment; filename="invoice.pdf"' },
+          },
+        })
+        env.debuggerEvent('Network.loadingFinished', { requestId: 'page', encodedDataLength: html.length })
+      },
+    })
+    environment.responseBody({ body: html.toString('base64'), base64Encoded: true })
+    const result = await environment.api.captureDownload({
+      tabId: 7, selector: '#download', timeoutMs: 250, accept: ['.zip'],
+    })
+    assert.equal(result.captured, false)
+    assert.equal(environment.calls.commands.includes('Network.getResponseBody'), false, 'the body is never read')
+  })
+
   it('honours accept: an earlier unrelated image loses to the requested PDF', async () => {
     const environment = createCaptureEnvironment({
       click: env => {
@@ -1082,19 +1494,95 @@ describe('capture download orchestration', () => {
 
   it('reads the URL of a tab the click opened and closes it', async () => {
     const environment = createCaptureEnvironment({
-      click: env => env.tabOpened(
-        { id: 21, openerTabId: 7, pendingUrl: 'about:blank', url: 'about:blank' },
-        { id: 21, pendingUrl: 'https://docs.test/getDoc?orderId=42', url: 'https://docs.test/getDoc?orderId=42' },
-      ),
+      click: env => {
+        // The clicked tab's own debugger session reports the popup it opened;
+        // the tab itself can be created blank, and Chrome then reports the URL
+        // it loads. Only that URL match confirms the tab.
+        env.debuggerEvent('Page.windowOpen', { url: 'https://docs.test/getDoc?orderId=42' })
+        env.tabOpened(
+          { id: 21, openerTabId: 7, pendingUrl: 'about:blank', url: 'about:blank' },
+          { id: 21, pendingUrl: 'https://docs.test/getDoc?orderId=42', url: 'https://docs.test/getDoc?orderId=42' },
+        )
+        env.tabUpdated(21, { url: 'https://docs.test/getDoc?orderId=42' }, { id: 21, url: 'https://docs.test/getDoc?orderId=42' })
+      },
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
     assert.equal(result.captured, true)
     assert.equal(result.source, 'url')
     assert.equal(result.via, 'window-open')
     assert.equal(result.sourceOrigin, 'https://docs.test')
-    // Closed as soon as its URL was read, and again by the finally for safety.
-    assert.deepEqual(environment.calls.removedTabs, [21, 21])
+    // Confirmed when the tab reports the claimed URL; that update already
+    // supplies the URL, so the tab is closed once by the finally.
+    assert.deepEqual(environment.calls.removedTabs, [21])
     assert.deepEqual(environment.listenerCounts(), { downloads: 0, tabs: 0, tabUpdates: 0, debugger: 0 })
+  })
+
+  it('does not read or close a tab that only shares the clicked tab as opener', async () => {
+    // A Cmd/middle-click opens a tab with openerTabId set but no Page.windowOpen
+    // event: it is the user's tab, so it must never be read or closed.
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.tabOpened({ id: 23, openerTabId: 7 }, { id: 23, url: 'https://bank.test/account' })
+        env.tabUpdated(23, { url: 'https://bank.test/statement.pdf' }, { id: 23, url: 'https://bank.test/statement.pdf' })
+      },
+    })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 200 })
+    assert.equal(result.captured, false)
+    assert.deepEqual(environment.calls.removedTabs, [])
+    assert.deepEqual(environment.calls.paused, [])
+  })
+
+  it('never pairs a window-open claim with a blank tab by opener or arrival order', async () => {
+    // Page.windowOpen arrives first, then a tab the user opened with the clicked
+    // tab as its opener. It is still blank, so it cannot be the claimed popup;
+    // matching by opener alone would read, close, and possibly pause the user's
+    // tab before its own URL is known.
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.debuggerEvent('Page.windowOpen', { url: 'https://docs.test/getDoc?orderId=42' })
+        env.tabOpened({ id: 24, openerTabId: 7, pendingUrl: 'about:blank', url: 'about:blank' })
+      },
+    })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 250 })
+    assert.equal(result.captured, false)
+    assert.deepEqual(environment.calls.removedTabs, [])
+    assert.deepEqual(environment.calls.paused, [])
+  })
+
+  it('never confirms a bank tab on a window-open claim for a different URL', async () => {
+    // The seat-3 scenario: an unrelated tab (opener set, at a bank URL) and a
+    // Page.windowOpen claim for another URL arrive in the same capture. Only an
+    // exact URL match may confirm the tab.
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.debuggerEvent('Page.windowOpen', { url: 'https://docs.test/statement.pdf' })
+        env.tabOpened({ id: 25, openerTabId: 7 }, { id: 25, url: 'https://bank.test/statement.pdf' })
+      },
+    })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 250 })
+    assert.equal(result.captured, false)
+    assert.deepEqual(environment.calls.removedTabs, [])
+    assert.deepEqual(environment.calls.paused, [])
+  })
+
+  it('keeps the window-open claim for the popup that downloads its own document', async () => {
+    // The tab is confirmed by the URL Page.windowOpen reported, and Chrome
+    // reports the same URL as a download of that document. The claim must be
+    // re-armed for the download instead of being consumed by the tab alone.
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.debuggerEvent('Page.windowOpen', { url: 'https://docs.test/getDoc?orderId=42' })
+        env.tabOpened({ id: 31, openerTabId: 7, pendingUrl: 'https://docs.test/getDoc?orderId=42' })
+        env.download({ id: 32, url: 'https://docs.test/getDoc?orderId=42', mime: 'application/pdf' })
+      },
+    })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    assert.equal(result.captured, true)
+    assert.equal(result.via, 'window-open')
+    // The download of the popup's own document was owned, paused, not left
+    // untracked in Downloads.
+    assert.deepEqual(environment.calls.paused, [32])
+    assert.equal(typeof result.captureId, 'string')
   })
 
   it('reads a page-created blob inside the page and restores the spy', async () => {
@@ -1180,6 +1668,28 @@ describe('capture download orchestration', () => {
     assert.equal(result.via, 'blob-anchor')
     assert.equal(result.suggestedFileName, 'facture-42.pdf')
     assert.equal(Buffer.from(result.base64, 'base64').toString(), '%PDF-1.7 fetched')
+  })
+
+  it('accepts a blob download by the anchor name an extension list matches', async () => {
+    // The blob: URL ends in a UUID, so only the anchor's download name can show
+    // that this is the .zip the caller asked for.
+    const bytes = Buffer.from('PK\u0003\u0004 zip body')
+    const environment = createCaptureEnvironment({ click: () => {} })
+    environment.anchors = [{ href: 'blob:https://shop.test/9f2c', download: 'invoice.zip', at: 5 }]
+    environment.blobPayload = () => ({
+      via: 'page',
+      finalUrl: 'blob:https://shop.test/9f2c',
+      contentType: 'application/octet-stream',
+      contentDisposition: '',
+      bytes: bytes.length,
+      base64: bytes.toString('base64'),
+    })
+    const result = await environment.api.captureDownload({
+      tabId: 7, selector: '#download', accept: ['.zip'], timeoutMs: 300,
+    })
+    assert.equal(result.captured, true)
+    assert.equal(result.via, 'blob-anchor')
+    assert.equal(result.suggestedFileName, 'invoice.zip')
   })
 
   it('reads a response body recorded by the page fetch spy', async () => {
@@ -1288,13 +1798,94 @@ describe('capture download orchestration', () => {
   })
 
   it('resumes a paused download at once when the click selects no file', async () => {
+    // The download is accepted and paused, then dropped by the byte budget, so
+    // no candidate is selectable: the finally must resume it and drop its record.
     const environment = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 72, url: 'https://shop.test/report.csv', mime: 'text/csv' }),
+      click: env => env.tabDownload({
+        id: 72, url: 'https://shop.test/report.csv', mime: 'application/pdf', fileSize: 2_048,
+      }),
+      byteBudget: 0,
     })
-    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', accept: ['.zip'], timeoutMs: 150 })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 150 })
     assert.equal(result.captured, false)
+    assert.equal(result.captureId, undefined)
+    assert.deepEqual(environment.calls.paused, [72])
+    assert.deepEqual(environment.calls.resumed, [72])
+    assert.deepEqual(environment.calls.erased, [])
+    assert.equal(environment.local.get('dsh-capture-download-cleanups'), undefined)
+  })
+
+  it('resumes a paused download when the capture is aborted during the tail', async () => {
+    // A dialog or a caller abort can interrupt the tail after a file was chosen
+    // but before the plugin ever receives a capture id. The paused download must
+    // be resumed by the finally, not left for the cleanup alarm.
+    const bytes = Buffer.from('%PDF-1.7 abort')
+    const controller = new AbortController()
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({ id: 301, url: 'blob:https://shop.test/late', mime: 'application/pdf' }),
+    })
+    environment.responses = [{ url: 'https://shop.test/invoice.pdf', type: 'application/pdf', size: bytes.length, at: 1 }]
+    environment.responsePayload = () => ({ base64: bytes.toString('base64'), bytes: bytes.length, contentType: 'application/pdf' })
+    setTimeout(() => controller.abort(), 60)
+    await assert.rejects(
+      environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 3_000 }, controller.signal))
+    assert.deepEqual(environment.calls.paused, [301])
+    assert.deepEqual(environment.calls.resumed, [301])
+    assert.equal(environment.local.get('dsh-capture-download-cleanups'), undefined)
+  })
+
+  it('returns as soon as the chosen bytes match an owned download already claimed', async () => {
+    // The file is chosen from the page's response, and the download of those
+    // same bytes was claimed before the choice. Waiting out the tail would add
+    // 1.5 s to a download that is already owned; the tail exists only for a
+    // copy that has not arrived yet.
+    const bytes = Buffer.from('%PDF-1.7 owned already')
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({
+        id: 130, url: 'https://shop.test/invoice.pdf', mime: 'application/pdf', fileSize: bytes.length,
+      }),
+    })
+    environment.responses = [{ url: 'https://shop.test/invoice.pdf', type: 'application/pdf', size: bytes.length, at: 1 }]
+    environment.responsePayload = () => ({ base64: bytes.toString('base64'), bytes: bytes.length, contentType: 'application/pdf' })
+    environment.downloadSizes = { 130: bytes.length }
+    const startedAt = Date.now()
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 3_000 })
+    const elapsed = Date.now() - startedAt
+    assert.equal(result.via, 'response')
+    assert.deepEqual(environment.calls.paused, [130])
+    assert.ok(elapsed < 1_200, 'an already-owned copy resolves well before the tail (' + String(elapsed) + ' ms)')
+  })
+
+  it('returns as soon as the click\'s own download is claimed', async () => {
+    const environment = createCaptureEnvironment({
+      click: env => env.tabDownload({ id: 122, url: 'https://shop.test/x.pdf', mime: 'application/pdf' }),
+    })
+    environment.downloadSizes = { 122: 900 }
+    const startedAt = Date.now()
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 3_000 })
+    const elapsed = Date.now() - startedAt
+    assert.equal(result.via, 'download')
+    // A claimed download already has its copy; waiting out the 1.5 s tail would
+    // only add latency to every ordinary download.
+    assert.ok(elapsed < 1_200, 'a claimed download resolves well before the tail (' + String(elapsed) + ' ms)')
+    assert.deepEqual(environment.calls.paused, [122])
+  })
+
+  it('leaves an unrelated download that arrives during the tail untouched', async () => {
+    // The file is chosen from the page response at once; another tab's download
+    // arrives while the tail is still listening and must not be paused.
+    const bytes = Buffer.from('%PDF-1.7 tail')
+    const environment = createCaptureEnvironment({ click: () => {} })
+    environment.responses = [{ url: 'https://shop.test/invoice.pdf', type: 'application/pdf', size: bytes.length, at: 1 }]
+    environment.responsePayload = () => ({ base64: bytes.toString('base64'), bytes: bytes.length, contentType: 'application/pdf' })
+    setTimeout(() => environment.download({
+      id: 123, url: 'https://shop.test/other.pdf', mime: 'application/pdf', fileSize: bytes.length,
+    }), 20)
+    environment.downloadSizes = { 123: bytes.length }
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    assert.equal(result.via, 'response')
     assert.deepEqual(environment.calls.paused, [])
-    assert.deepEqual(environment.calls.resumed, [])
+    assert.deepEqual(environment.calls.erased, [])
   })
 })
 
@@ -1323,7 +1914,7 @@ describe('capture download and later dialogs', () => {
       chrome: {
         storage: {
           onChanged: { addListener() {} },
-          local: { async setAccessLevel() {}, async get() { return {} } },
+          local: { async setAccessLevel() {}, async get() { return {} }, async set() {}, async remove() {} },
           session: { async get() { return {} }, async set() {}, async remove() {} },
         },
         alarms: { async create() {}, async clear() {} },

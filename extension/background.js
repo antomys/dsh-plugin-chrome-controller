@@ -1,4 +1,4 @@
-import { matchesAccept, requireAcceptList, selectDownloadCandidate } from './download-capture.js'
+import { CAPTURE_MIME_POLICY, matchesAccept, requireAcceptList, selectDownloadCandidate } from './download-capture.js'
 import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, normalizeDshOrigin } from './origin.js'
 import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } from './poi.js'
 import { normalizeText, selectElementTarget, validateTargetDeclaration } from './element-target.js'
@@ -155,8 +155,12 @@ const MAX_CAPTURE_DOWNLOAD_RESPONSE_BODIES = 10
 const MAX_CAPTURE_DOWNLOAD_NETWORK_BYTES = 20 * 1024 * 1024
 const MAX_CAPTURE_DOWNLOAD_ALSO = 10
 // How long owned downloads stay paused waiting for the plugin's save report.
-// Longer than the plugin's 180 s bound on a save (which can wait for the
-// user to approve a credentialed fetch), so a slow save is never duplicated.
+// Longer than the plugin's 180 s bound on one save. That bound applies to each
+// request, though, and a credentialed download can need one approval per
+// redirect (up to five), so a human-paced approval chain can outlast this
+// window: the capture is then settled as unsaved, the download is resumed, and
+// the plugin reports leftInDownloads: 'unknown'. The result is a duplicate in
+// Downloads, never a lost file, which is the failure direction this tool keeps.
 const CAPTURE_DOWNLOAD_CLEANUP_WAIT_MS = 210_000
 // Base64 inflates by 4/3, so 10 MB stays below the DSH bridge's 20 MB body limit.
 const MAX_FETCH_FILE_BYTES = 10 * 1024 * 1024
@@ -8249,7 +8253,7 @@ async function captureNetwork(params, signal) {
  * the wrappers with the old document, which is why the tool reports
  * navigated: true and a second call is the retry.
  */
-function installCaptureDownloadSpy() {
+function installCaptureDownloadSpy(accept, rejectPolicy) {
   const KEY = '__dshCaptureDownloadSpy'
   const MAX_RECORDS = 20
   const MAX_RESPONSES = 8
@@ -8257,6 +8261,27 @@ function installCaptureDownloadSpy() {
   // The debugger source budgets 20 MB for response bodies; keep the page copy
   // under the same budget so one click cannot pin 8 x 10 MB in the tab.
   const MAX_RECORDED_RESPONSE_BYTES = 20 * 1024 * 1024
+  const acceptList = Array.isArray(accept) ? accept : []
+  // A type the caller asked for explicitly is kept, as matchesAccept does.
+  const acceptedByMime = mime => acceptList.some(entry => {
+    const value = String(entry ?? '').trim().toLowerCase()
+    if (!value.includes('/')) return false
+    return mime !== '' && mime.startsWith(value.split(';')[0])
+  })
+  // The page world cannot import download-capture.js, so the shipped rejection
+  // policy is injected as data instead of being copied here and drifting.
+  const rejectedTypes = Array.isArray(rejectPolicy?.types) ? rejectPolicy.types : []
+  const rejectedSuffixes = Array.isArray(rejectPolicy?.suffixes) ? rejectPolicy.suffixes : []
+  const rejectedMime = mime => {
+    if (mime === '' || acceptedByMime(mime)) return false
+    return rejectedTypes.includes(mime) || rejectedSuffixes.some(suffix => mime.endsWith(suffix))
+  }
+  // A declared Content-Length, when the response names one.
+  const declaredBytes = value => {
+    if (typeof value !== 'string' || value.trim() === '') return undefined
+    const parsed = Number(value)
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined
+  }
   const previous = globalThis[KEY]
   if (previous !== undefined && previous.active === true) {
     try { URL.createObjectURL = previous.originalCreateObjectURL } catch {}
@@ -8291,9 +8316,7 @@ function installCaptureDownloadSpy() {
       if (size === 0 || size > MAX_RESPONSE_BYTES) return
       if (state.recordedResponseBytes + size > MAX_RECORDED_RESPONSE_BYTES) return
       const mime = String(type ?? '').split(';')[0].trim().toLowerCase()
-      if (mime === 'text/html' || mime === 'application/xhtml+xml' || mime === 'text/css'
-        || mime === 'application/json' || mime.endsWith('+json')
-        || mime.includes('javascript') || mime.includes('ecmascript')) return
+      if (rejectedMime(mime)) return
       const text = String(url ?? '')
       if (text === '' || text.startsWith('blob:')) return
       state.responses.push({ url: text, type: String(type ?? ''), size, buffer, at: Date.now() })
@@ -8341,6 +8364,15 @@ function installCaptureDownloadSpy() {
             if (!response || response.ok === false || response.type === 'opaque' || response.type === 'opaqueredirect') return
             const headers = response.headers
             const type = typeof headers?.get === 'function' ? headers.get('content-type') : ''
+            // Decide from the declared length and the current budget before
+            // cloning: a body that cannot be recorded must not be copied into
+            // the page's heap first, and a request made once the budget is spent
+            // must not cost a transient copy either.
+            const declared = declaredBytes(typeof headers?.get === 'function' ? headers.get('content-length') : undefined)
+            if (declared !== undefined && (declared === 0 || declared > MAX_RESPONSE_BYTES)) return
+            if (state.responses.length >= MAX_RESPONSES) return
+            if (state.recordedResponseBytes >= MAX_RECORDED_RESPONSE_BYTES) return
+            if (declared !== undefined && state.recordedResponseBytes + declared > MAX_RECORDED_RESPONSE_BYTES) return
             response.clone().arrayBuffer()
               .then(buffer => recordResponse(response.url, type, buffer))
               .catch(() => {})
@@ -8361,15 +8393,23 @@ function installCaptureDownloadSpy() {
           try {
             const url = this.responseURL
             const type = this.getResponseHeader('content-type') ?? ''
+            // Skip an oversized or already-budgeted body before copying it.
+            const declared = declaredBytes(this.getResponseHeader('content-length'))
+            if (declared !== undefined && (declared === 0 || declared > MAX_RESPONSE_BYTES)) return
+            if (state.responses.length >= MAX_RESPONSES || state.recordedResponseBytes >= MAX_RECORDED_RESPONSE_BYTES) return
             const response = this.response
             if (response instanceof Blob) {
+              if (response.size === 0 || response.size > MAX_RESPONSE_BYTES) return
               response.arrayBuffer()
                 .then(buffer => recordResponse(url, type || response.type, buffer))
                 .catch(() => {})
             } else if (response instanceof ArrayBuffer) {
+              if (response.byteLength === 0 || response.byteLength > MAX_RESPONSE_BYTES) return
               recordResponse(url, type, response.slice(0))
             } else if (typeof response === 'string') {
-              recordResponse(url, type, new TextEncoder().encode(response).buffer)
+              const encoded = new TextEncoder().encode(response)
+              if (encoded.byteLength === 0 || encoded.byteLength > MAX_RESPONSE_BYTES) return
+              recordResponse(url, type, encoded.buffer)
             }
           } catch {
             // A response type we cannot read is skipped; the page still gets it.
@@ -8496,6 +8536,32 @@ function networkResponseDisposition(response) {
   return typeof header === 'string' ? header : ''
 }
 
+/** The file name a Content-Disposition header proposes, if it names one. */
+function captureDispositionFileName(value) {
+  if (typeof value !== 'string' || value === '') return undefined
+  // RFC 5987: filename*=charset'language'percent-encoded-name. The charset and
+  // language may be empty, and the escapes must be decoded before use. A
+  // filename* that yields nothing falls back to the plain filename parameter.
+  const extended = /filename\*\s*=\s*([^;']*)'([^']*)'([^;\r\n]*)/iu.exec(value)
+  if (extended !== null) {
+    const charset = extended[1].trim().toLowerCase()
+    let encoded = extended[3].trim()
+    if (encoded.length >= 2 && ((encoded.startsWith('"') && encoded.endsWith('"'))
+      || (encoded.startsWith("'") && encoded.endsWith("'")))) encoded = encoded.slice(1, -1)
+    if (encoded !== '') {
+      let decoded = encoded
+      if (charset === '' || charset === 'utf-8' || charset === 'utf8' || charset === 'iso-8859-1') {
+        try { decoded = decodeURIComponent(encoded) } catch { decoded = encoded }
+      }
+      const name = captureSuggestedFileName(decoded)
+      if (name !== undefined) return name
+    }
+  }
+  const plain = /filename\s*=\s*(?:"([^"]*)"|([^;\r\n]+))/iu.exec(value)
+  const raw = (plain?.[1] ?? plain?.[2] ?? '').trim()
+  return captureSuggestedFileName(raw)
+}
+
 /**
  * Whether a Chrome download is confirmed to come from this capture's click.
  * Chrome's DownloadItem has no originating tab, and a same-origin referrer can
@@ -8513,18 +8579,51 @@ function captureOwnsDownload(state, item) {
 }
 
 /**
- * Whether a tab is confirmed to be a popup this capture's click opened: Chrome
- * names the clicked tab as its opener, or it is the next unclaimed tab for a
- * Page.windowOpen URL the clicked tab reported. Takes that claim when matched.
+ * Whether a tab is confirmed to be a popup this capture's click opened.
+ *
+ * `openerTabId` alone proves nothing: a Cmd/middle-click on a link, the
+ * Downloads bubble, or another extension all open a tab with the clicked tab as
+ * its opener without the page being asked. Only a Page.windowOpen URL the
+ * clicked tab's own debugger session reported, and that the tab actually shows,
+ * confirms a tab (that event also fires for noopener and target=_blank popups).
+ * A blank tab is never confirmed on its opener or on arrival order: if the event
+ * precedes the tab, its claim waits for the tab update that loads the URL.
+ * A popup Chrome reports no URL for (window.open('') then navigating) is
+ * therefore not followed: its download stays in Downloads, never a closed tab.
+ * Takes that claim when matched.
  */
 function captureOwnsTab(state, tab) {
-  if (tab?.openerTabId === state.tabId) return true
   return takeCaptureClaim(state.windowOpenClaims, [tab?.pendingUrl, tab?.url])
+}
+
+/**
+ * Whether one just-reported Page.windowOpen URL is the URL of an unconfirmed
+ * tab. Only an exact URL match counts, so an unrelated tab that happens to have
+ * the clicked tab as its opener can never consume the claim.
+ */
+function captureTabHasClaim(state, tab, url) {
+  const key = captureClaimKey(url)
+  if (key === undefined) return false
+  if (![tab?.pendingUrl, tab?.url].some(value => captureClaimKey(value) === key)) return false
+  return takeCaptureClaim(state.windowOpenClaims, [url])
 }
 
 /** The popup URL a window-open claim matched for this tab, if it was one. */
 function capturePopupUrl(tab) {
-  return [tab?.pendingUrl, tab?.url].find(value => captureClaimKey(value) !== undefined)
+  return [tab?.pendingUrl, tab?.url].find(value => {
+    const key = captureClaimKey(value)
+    // about:blank names no document, so it must not become a claim or candidate.
+    return key !== undefined && !/^about:/iu.test(key)
+  })
+}
+
+/** Whether an already-owned download of the chosen URL has the chosen byte count. */
+function captureOwnsChosenBytes(state, chosen) {
+  if (!Number.isSafeInteger(chosen?.bytes) || chosen.bytes <= 0) return false
+  const key = captureClaimKey(chosen?.url)
+  if (key === undefined) return false
+  return [...state.ownedDownloads.values()]
+    .some(entry => entry.bytes === chosen.bytes && entry.urls.includes(key))
 }
 
 /**
@@ -8569,20 +8668,28 @@ function captureSuggestedFileName(value) {
  *
  * A download still running is cancelled. One that already finished cannot be
  * cancelled: erasing its entry drops it from Chrome's list but leaves the file
- * in the Downloads folder, so its file is deleted instead.
+ * in the Downloads folder, so its file is deleted instead. Returns true only
+ * when the copy is gone; a locked or already-moved file keeps its entry, so the
+ * caller counts it as left rather than reporting a cleanup that did not happen.
  */
 async function discardChromeDownload(id) {
   let state
   try {
     const [item] = await chrome.downloads.search({ id })
     state = item?.state
-  } catch {}
+  } catch {
+    return false
+  }
+  // Removing the file (or cancelling the transfer) is what the workspace needs;
+  // erasing the now-dead list entry is cosmetic, so a failed erase must not turn
+  // a removed copy into a reported leftover.
   if (state === 'complete') {
-    try { await chrome.downloads.removeFile(id) } catch {}
+    try { await chrome.downloads.removeFile(id) } catch { return false }
   } else {
-    try { await chrome.downloads.cancel(id) } catch {}
+    try { await chrome.downloads.cancel(id) } catch { return false }
   }
   try { await chrome.downloads.erase({ id }) } catch {}
+  return true
 }
 
 /** Let Chrome finish a download the capture paused but did not replace. */
@@ -8608,24 +8715,24 @@ function recordCaptureDownloadCandidate(state, candidate) {
 }
 
 /**
- * Build the capture state and its three Chrome event listeners. Sources are
- * armed before the click: downloads are intercepted and cancelled on creation,
- * tabs opened by the click are remembered so their URL can be read, and
+ * Build the capture state and its four Chrome event listeners (downloads,
+ * tab creation, tab updates, and the debugger's own events). Sources are armed
+ * before the click: a download the clicked tab confirms it started is paused,
+ * not cancelled, and settled only after the plugin reports the save; tabs the
+ * click confirms are remembered so their URL can be read and the tab closed;
  * network responses with a file type are kept for a body read when they finish.
  */
-function createCaptureDownloadState({ tabId, tabUrl, tabOrigin, accept }) {
+function createCaptureDownloadState({ tabId, accept }) {
   const state = {
     captureId: crypto.randomUUID(),
     tabId,
-    tabUrl,
-    tabOrigin,
     accept,
     candidates: [],
     navigated: false,
     spyInstalled: false,
     lastSpyReadAt: 0,
     seenUrls: new Set(),
-    // Popups confirmed to be this click's (opener or Page.windowOpen URL).
+    // Popups confirmed to be this click's, by the URL Page.windowOpen reported.
     openedTabs: new Map(),
     // Tabs created during the capture that are not confirmed yet: never read,
     // closed, or used for attribution unless a confirmation arrives.
@@ -8665,9 +8772,15 @@ function createCaptureDownloadState({ tabId, tabUrl, tabOrigin, accept }) {
     try {
       if (!isRecord(tab) || !Number.isSafeInteger(tab.id) || tab.id === state.tabId) return
       if (captureOwnsTab(state, tab)) {
-        confirmCaptureTab(state, tab.id, tab.openerTabId === state.tabId ? undefined : capturePopupUrl(tab))
+        // Keep the claim: the popup's own document may be downloaded after the
+        // tab is confirmed, and confirmCaptureTab re-arms it for that download.
+        confirmCaptureTab(state, tab.id, capturePopupUrl(tab))
+        return
       }
-      else if (state.unconfirmedTabs.size < MAX_CAPTURE_DOWNLOAD_CANDIDATES) state.unconfirmedTabs.set(tab.id, tab)
+      // No URL match: this is the user's tab (or a tab whose Page.windowOpen
+      // claim has not arrived yet). It is never read or closed; a later tab
+      // update that loads the claimed URL confirms it instead.
+      if (state.unconfirmedTabs.size < MAX_CAPTURE_DOWNLOAD_CANDIDATES) state.unconfirmedTabs.set(tab.id, tab)
     } catch {
       // Ignore a tab event that cannot be read.
     }
@@ -8680,7 +8793,7 @@ function createCaptureDownloadState({ tabId, tabUrl, tabOrigin, accept }) {
       if (state.unconfirmedTabs.has(updatedTabId)) {
         const candidate = { ...state.unconfirmedTabs.get(updatedTabId), ...tab, url: changeInfo?.url ?? tab?.url }
         if (!captureOwnsTab(state, candidate)) return
-        confirmCaptureTab(state, updatedTabId, candidate.openerTabId === state.tabId ? undefined : capturePopupUrl(candidate))
+        confirmCaptureTab(state, updatedTabId, capturePopupUrl(candidate))
       }
       if (!state.openedTabs.has(updatedTabId) || state.openedTabs.get(updatedTabId) !== undefined) return
       const url = captureCandidateUrl(changeInfo?.url)
@@ -8715,13 +8828,16 @@ function createCaptureDownloadState({ tabId, tabUrl, tabOrigin, accept }) {
         if (typeof eventParams.url !== 'string' || eventParams.url === '') return
         addCaptureClaim(state.windowOpenClaims, eventParams.url)
         // The claim confirms one popup tab, or the download its document starts
-        // when Chrome reports that first.
+        // when Chrome reports that first. Only this event confirms a tab: the
+        // opener alone is what a user's Cmd/middle-click also produces.
         for (const [tabId, tab] of [...state.unconfirmedTabs]) {
-          if (captureOwnsTab(state, tab)) {
-            confirmCaptureTab(state, tabId, tab.openerTabId === state.tabId ? undefined : eventParams.url)
-            return
-          }
+          if (!captureTabHasClaim(state, tab, eventParams.url)) continue
+          confirmCaptureTab(state, tabId, eventParams.url)
+          return
         }
+        // No tab shows this URL yet. The claim stays armed for the tab that
+        // loads it (or for the document download at that URL); it is never
+        // paired with a tab by opener or arrival order.
         confirmCaptureDownloads(state)
         return
       }
@@ -8741,16 +8857,26 @@ function createCaptureDownloadState({ tabId, tabUrl, tabOrigin, accept }) {
         const url = captureCandidateUrl(response.url)
         if (url === undefined) return
         const contentType = networkResponseContentType(response)
-        // Bodies are only fetched for files the capture could save, so a click's
-        // page loads and analytics responses never cost memory.
-        if (!matchesAccept({ contentType, url }, state.accept)) return
+        const contentDisposition = networkResponseDisposition(response)
+        // An extension entry must be matched against the name the response
+        // declares, since an endpoint URL often has none. The same name is kept
+        // on the record: selection re-applies matchesAccept, so a response that
+        // passed this gate without it could never be chosen and would only spend
+        // the capture's body budget.
+        const suggestedFileName = captureDispositionFileName(contentDisposition)
+        if (!matchesAccept({
+          contentType,
+          url,
+          ...(suggestedFileName === undefined ? {} : { suggestedFileName }),
+        }, state.accept)) return
         state.responseRequests.set(requestId, {
           requestId,
           url,
           status: Number(response.status) || 0,
           resourceType: String(eventParams.type ?? ''),
           contentType,
-          contentDisposition: networkResponseDisposition(response),
+          contentDisposition,
+          ...(suggestedFileName === undefined ? {} : { suggestedFileName }),
           encodedDataLength: 0,
           observedAt: Date.now(),
         })
@@ -8803,12 +8929,20 @@ function confirmCaptureTab(state, tabId, popupUrl) {
 function claimCaptureDownload(state, item) {
   const url = captureCandidateUrl(item.finalUrl || item.url)
   const contentType = typeof item.mime === 'string' ? item.mime : ''
-  if (url === undefined || !matchesAccept({ url, contentType }, state.accept)) return
+  const suggestedFileName = captureSuggestedFileName(item.filename)
+  // Chrome names a blob: download from the anchor's download attribute and a
+  // Content-Disposition download from its header, so an accept list of
+  // extensions must be checked against that name, not the URL's last segment.
+  if (url === undefined || !matchesAccept({ url, contentType, filename: suggestedFileName }, state.accept)) return
   // The plugin refuses to fetch a file this large, so this download could never
   // be saved from its URL: leave it to Chrome instead of pausing it for nothing.
   if (Number.isSafeInteger(item.fileSize) && item.fileSize > MAX_FETCH_FILE_BYTES) return
   if (state.ownedDownloads.has(item.id)) return
-  const entry = { urls: [item.url, item.finalUrl].map(captureClaimKey).filter(value => value !== undefined), paused: false }
+  const fileSize = Number.isSafeInteger(item.fileSize) && item.fileSize > 0 ? item.fileSize : undefined
+  const entry = {
+    urls: [item.url, item.finalUrl].map(captureClaimKey).filter(value => value !== undefined),
+    ...(fileSize === undefined ? {} : { bytes: fileSize }),
+  }
   state.ownedDownloads.set(item.id, entry)
   // The record (and its alarm) exists before the pause can land, so a worker
   // restart or a closed browser never leaves a paused download unrecorded.
@@ -8817,12 +8951,19 @@ function claimCaptureDownload(state, item) {
   // A completed download stays tracked only so that, once the workspace holds
   // that same file, the duplicate can be removed from disk; it is never
   // resumed or otherwise touched.
-  state.pendingPauses.add(recorded.then(() => chrome.downloads.pause(item.id)).then(() => { entry.paused = true }, async () => {
-    const [current] = await chrome.downloads.search({ id: item.id }).catch(() => [])
-    if (current?.state === 'complete') entry.completed = true
-    else state.ownedDownloads.delete(item.id)
-  }))
-  const suggestedFileName = captureSuggestedFileName(item.filename)
+  state.pendingPauses.add(recorded
+    .then(() => chrome.downloads.pause(item.id))
+    .then(() => {}, async () => {
+      const [current] = await chrome.downloads.search({ id: item.id }).catch(() => [])
+      if (current?.state === 'complete') {
+        entry.completed = true
+        // Completion is the one state a restarting worker must still know: a
+        // completed download is never resumed and never erased unverified.
+        await persistCaptureDownloadEntry(state, item.id, entry)
+      } else {
+        state.ownedDownloads.delete(item.id)
+      }
+    }))
   const fromPopup = entry.urls.some(value => state.popupDownloadUrls.has(value))
     || !entry.urls.some(value => state.clickDownloadUrls.has(value))
   recordCaptureDownloadCandidate(state, {
@@ -8831,7 +8972,7 @@ function claimCaptureDownload(state, item) {
     url,
     contentType,
     ...(suggestedFileName === undefined ? {} : { suggestedFileName }),
-    ...(Number.isSafeInteger(item.fileSize) && item.fileSize > 0 ? { bytes: item.fileSize } : {}),
+    ...(fileSize === undefined ? {} : { bytes: fileSize }),
     observedAt: Date.now(),
   })
 }
@@ -8859,6 +9000,7 @@ async function loadCaptureDownloadResponseBody(state, record) {
       url: record.url,
       contentType: record.contentType,
       contentDisposition: record.contentDisposition,
+      ...(record.suggestedFileName === undefined ? {} : { suggestedFileName: record.suggestedFileName }),
       base64,
       bytes,
       observedAt: record.observedAt,
@@ -8877,7 +9019,9 @@ async function armCaptureDownloadSources(state, target) {
   chrome.tabs.onUpdated?.addListener(state.onTabUpdated)
   chrome.debugger.onEvent.addListener(state.onDebuggerEvent)
   try {
-    await runInFrame(state.tabId, 0, installCaptureDownloadSpy, [], 'MAIN')
+    // The page world cannot import matchesAccept or isRejectedMimeType, so it
+    // gets the validated accept list and the shipped rejection policy as data.
+    await runInFrame(state.tabId, 0, installCaptureDownloadSpy, [state.accept ?? null, CAPTURE_MIME_POLICY], 'MAIN')
     state.spyInstalled = true
   } catch {
     // A page that cannot run injected scripts still has the download, tab, and
@@ -8919,44 +9063,65 @@ async function disarmCaptureDownloadSources(state) {
  */
 async function settleCaptureDownloads(owned, savedUrl, savedBytes) {
   const saved = captureClaimKey(savedUrl)
-  const tracked = [...owned].filter(([, entry]) => entry.paused !== false || entry.completed === true)
+  const recorded = [...owned]
   owned.clear()
+  // Without a save there is nothing to remove, so every recorded download that
+  // is not known to be complete is resumed. With a save every recorded download
+  // is a possible copy of the file, and the ones not removed are resumed. A
+  // completed download is never resumed; in the no-save path it stays in
+  // Downloads and is reported as left.
+  const tracked = saved === undefined ? recorded.filter(([, entry]) => entry.completed !== true) : recorded
+  // A completed download excluded above still sits in Downloads: count it as
+  // left even though it is never resumed.
+  let left = recorded.length - tracked.length
   // The saved file's own download is removed only when that can be verified:
   // its size, as Chrome reports it, equals the saved byte count, and it is the
-  // only such download (at the saved URL if one matches the URL, otherwise
-  // among all of them). A second fetch of a one-time URL can return other
-  // bytes, and two invoices from one template can share a length, so neither
-  // the URL alone nor the first same-size download proves "same file". When in
-  // doubt nothing is removed: a duplicate in Downloads, never a loss.
+  // only possible such download (at the saved URL if one matches the URL,
+  // otherwise among all of them). A second fetch of a one-time URL can return
+  // other bytes, and two invoices from one template can share a length, so
+  // neither the URL alone nor the first same-size download proves "same file".
+  // An entry whose size Chrome cannot report could be that same file, so it
+  // also breaks uniqueness. When in doubt nothing is removed: a duplicate in
+  // Downloads, never a loss.
   let match
   if (saved !== undefined && Number.isSafeInteger(savedBytes) && savedBytes > 0) {
     const sized = []
+    let unverifiable = 0
     for (const candidate of tracked) {
-      if (candidate[1].ambiguous === true) continue
+      // An ambiguous entry may be another tab's copy of the same URL.
+      if (candidate[1].ambiguous === true) { unverifiable++; continue }
       const bytes = await chromeDownloadBytes(candidate[0])
+      if (bytes === undefined) { unverifiable++; continue }
       if (bytes === savedBytes) sized.push(candidate)
     }
     const atUrl = sized.filter(([, entry]) => entry.urls.includes(saved))
     const pool = atUrl.length > 0 ? atUrl : sized
-    if (pool.length === 1) match = pool[0]
+    if (pool.length === 1 && unverifiable === 0) match = pool[0]
   }
-  let left = 0
+  let removed = 0
   for (const [id, entry] of tracked) {
     if (match !== undefined && id === match[0]) {
-      await discardChromeDownload(id)
-    } else {
-      left++
-      if (entry.completed !== true) await resumeChromeDownload(id)
+      if (await discardChromeDownload(id)) {
+        removed = 1
+        continue
+      }
+      // The copy could not be removed: report it as left, never as cleaned up.
     }
+    left++
+    if (entry.completed !== true) await resumeChromeDownload(id)
   }
-  return { removed: match === undefined ? 0 : 1, leftInDownloads: left }
+  return { removed, leftInDownloads: left }
 }
 
 /** The size Chrome reports for one download, when it knows it. */
 async function chromeDownloadBytes(id) {
   try {
     const [item] = await chrome.downloads.search({ id })
-    if (Number.isSafeInteger(item?.totalBytes) && item.totalBytes > 0) return item.totalBytes
+    // DownloadItem.fileSize is what Chrome reports for the file on disk.
+    // (Chromium currently fills it from the same total as totalBytes, so this
+    // is a defensive preference, not a decoded-versus-wire guarantee.) A size
+    // Chrome cannot report is unknown: removing bytes the workspace may not
+    // hold is the one failure this cleanup must never make.
     if (Number.isSafeInteger(item?.fileSize) && item.fileSize > 0) return item.fileSize
   } catch {}
   return undefined
@@ -8971,26 +9136,52 @@ const CAPTURE_CLEANUP_KEY = 'dsh-capture-download-cleanups'
 const CAPTURE_CLEANUP_ALARM = 'dsh-capture-download-cleanup'
 
 /**
- * Pending cleanups live in chrome.storage.session, not only in memory: a
- * service worker that restarts while a download is paused must still resume
- * it. Each entry is { owned: [[id, { urls, paused, completed? }]], selectedUrl,
- * deadline }. A record is written before the first download is paused, so a
- * paused download never exists without one.
+ * Pending cleanups live in chrome.storage.local, not only in memory: a worker
+ * that restarts while a download is paused must still resume it, and session
+ * storage is cleared on a browser restart and when the extension is disabled,
+ * reloaded, or updated, while Chrome can restore a paused download after a
+ * restart. Each entry is { owned: [[id, { urls, completed?, ambiguous? }]],
+ * selectedUrl, deadline }: only the fields settlement reads, and URLs reduced to
+ * origin and path so a signed download URL's query never lands in the profile.
+ * A record is written before the first download is paused, so a paused download
+ * never exists without one; the alarm is re-armed from the store at startup
+ * because an extension reload clears alarms.
  */
 async function readCaptureCleanups() {
-  const stored = (await chrome.storage.session.get(CAPTURE_CLEANUP_KEY))[CAPTURE_CLEANUP_KEY]
+  // chrome.storage.local is content-script readable by default, and this store
+  // can be written before any other settings read; restrict it first. A failure
+  // here is not fatal to the capture (the stored URLs carry no query string),
+  // but it must not make the settle path unusable.
+  await ensureTrustedLocalStorage().catch(() => {})
+  const stored = (await chrome.storage.local.get(CAPTURE_CLEANUP_KEY))[CAPTURE_CLEANUP_KEY]
   return isRecord(stored) ? stored : {}
 }
 
 async function writeCaptureCleanups(cleanups) {
   if (Object.keys(cleanups).length === 0) {
-    await chrome.storage.session.remove(CAPTURE_CLEANUP_KEY)
+    await chrome.storage.local.remove(CAPTURE_CLEANUP_KEY)
     await chrome.alarms.clear(CAPTURE_CLEANUP_ALARM).catch(() => {})
     return
   }
-  await chrome.storage.session.set({ [CAPTURE_CLEANUP_KEY]: cleanups })
-  const next = Math.min(...Object.values(cleanups).map(entry => entry.deadline))
-  await chrome.alarms.create(CAPTURE_CLEANUP_ALARM, { when: next })
+  await chrome.storage.local.set({ [CAPTURE_CLEANUP_KEY]: cleanups })
+  await armCaptureCleanupAlarm(cleanups)
+}
+
+/** Point the one cleanup alarm at the earliest deadline left in the store. */
+async function armCaptureCleanupAlarm(cleanups) {
+  const deadlines = Object.values(cleanups)
+    .map(entry => entry?.deadline)
+    .filter(value => Number.isFinite(value))
+  if (deadlines.length === 0) {
+    await chrome.alarms.clear(CAPTURE_CLEANUP_ALARM).catch(() => {})
+    return
+  }
+  await chrome.alarms.create(CAPTURE_CLEANUP_ALARM, { when: Math.min(...deadlines) })
+}
+
+/** Re-arm the cleanup alarm after an extension reload cleared it. */
+async function ensureCaptureCleanupAlarm() {
+  await armCaptureCleanupAlarm(await readCaptureCleanups())
 }
 
 // Every read-modify-write of the store runs on this chain, so two captures in
@@ -9008,15 +9199,51 @@ function withCaptureCleanups(update) {
   return run
 }
 
+/** A cleanup-store form of a URL: no query, fragment, credentials, or token. */
+function captureCleanupUrl(value) {
+  const key = captureClaimKey(value)
+  if (key === undefined) return undefined
+  try {
+    const url = new URL(key)
+    // A blob: URL's path is the inner URL; rebuild it so the stored key stays a
+    // stable URL that captureClaimKey parses back to the same string.
+    if (url.protocol === 'blob:') {
+      const inner = new URL(url.pathname)
+      return 'blob:' + inner.origin + inner.pathname
+    }
+    return url.origin + url.pathname
+  } catch {
+    return undefined
+  }
+}
+
 /** Write or refresh this capture's record, before any download it owns is paused. */
 function recordCaptureCleanup(state, selectedUrl) {
   return withCaptureCleanups(cleanups => {
+    // Persist only what settlement reads, with query-free URLs: the store is a
+    // file in the profile and a download URL can carry a signed token.
     cleanups[state.captureId] = {
-      owned: [...state.ownedDownloads],
-      selectedUrl: captureClaimKey(selectedUrl) ?? cleanups[state.captureId]?.selectedUrl ?? '',
+      owned: [...state.ownedDownloads].map(([id, entry]) => [id, {
+        urls: entry.urls.map(captureCleanupUrl).filter(value => value !== undefined),
+        ...(entry.completed === true ? { completed: true } : {}),
+        ...(entry.ambiguous === true ? { ambiguous: true } : {}),
+      }]),
+      selectedUrl: captureCleanupUrl(selectedUrl) ?? cleanups[state.captureId]?.selectedUrl ?? '',
       deadline: Date.now() + CAPTURE_DOWNLOAD_CLEANUP_WAIT_MS,
     }
   })
+}
+
+/** Refresh one download's recorded state after its pause outcome is known. */
+function persistCaptureDownloadEntry(state, id, entry) {
+  const completed = entry?.completed === true
+  return withCaptureCleanups(cleanups => {
+    const record = cleanups[state.captureId]
+    if (record === undefined) return
+    record.owned = record.owned.map(([ownedId, owned]) => (ownedId === id
+      ? [ownedId, { ...owned, ...(completed ? { completed: true } : {}) }]
+      : [ownedId, owned]))
+  }).catch(() => {})
 }
 
 /**
@@ -9275,33 +9502,43 @@ async function captureDownload(params, signal) {
   }
   const accept = requireCaptureAccept(params.accept)
   signal?.throwIfAborted()
-  const tab = await chrome.tabs.get(tabId)
-  const tabUrl = typeof tab?.url === 'string' ? tab.url : (typeof tab?.pendingUrl === 'string' ? tab.pendingUrl : '')
+  await chrome.tabs.get(tabId)
   return withDebugger(tabId, async target => {
     // Resolve the target before arming: the pointer must land while the capture
     // is already listening, and resolving can scroll the page.
     const clickPoint = await resolveClickPoint(params, mode, target)
-    const state = createCaptureDownloadState({ tabId, tabUrl, tabOrigin: captureSourceOrigin(tabUrl), accept })
+    const state = createCaptureDownloadState({ tabId, accept })
     let result
+    let settled = false
+    let unwinding = false
     try {
       await armCaptureDownloadSources(state, target)
       await dispatchClickAt(target, tabId, clickPoint.x, clickPoint.y, clickPoint.beforePress, clickPoint.beforePress)
       const deadline = Date.now() + timeoutMs
       let chosen
       let tailUntil = 0
+      let ownedAtChoice = 0
       for (;;) {
         signal?.throwIfAborted()
-        await collectCaptureDownloadCandidates(state)
-        const choice = chooseCapturedDownload(state)
-        if (choice !== undefined && chosen === undefined) {
-          chosen = capturedDownloadResult(state, choice)
-          tailUntil = Date.now() + CAPTURE_DOWNLOAD_TAIL_MS
+        // Once a file is chosen, only the download sources still matter: a
+        // download the page starts a moment later arrives through its own event,
+        // so no further page reads (tabs, blobs, bodies) are worth doing.
+        if (chosen === undefined) {
+          await collectCaptureDownloadCandidates(state)
+          const choice = chooseCapturedDownload(state)
+          if (choice !== undefined) {
+            chosen = capturedDownloadResult(state, choice)
+            ownedAtChoice = state.ownedDownloads.size
+            // A file chosen from a Chrome download already has its copy claimed.
+            // Only the other sources can be followed by a download of the same
+            // bytes, which is what the tail exists to claim.
+            if (choice.selected.via !== 'download') tailUntil = Date.now() + CAPTURE_DOWNLOAD_TAIL_MS
+          }
         }
         if (chosen !== undefined) {
           result = chosen
-          // The file is known; keep the sources armed until the download this
-          // click started is claimed, so its copy can be removed after the save.
-          if (state.ownedDownloads.size === 0 && Date.now() < tailUntil) {
+          const claimed = state.ownedDownloads.size > ownedAtChoice || captureOwnsChosenBytes(state, chosen)
+          if (!claimed && Date.now() < tailUntil) {
             await delay(CAPTURE_DOWNLOAD_POLL_MS, signal ?? new AbortController().signal)
             continue
           }
@@ -9319,16 +9556,23 @@ async function captureDownload(params, signal) {
         }
         await delay(Math.min(CAPTURE_DOWNLOAD_POLL_MS, remaining), signal ?? new AbortController().signal)
       }
+    } catch (error) {
+      // An abort during the tail leaves `result` set to a file the caller will
+      // never receive: without this the paused download would wait for the
+      // cleanup alarm instead of the finally below.
+      unwinding = true
+      throw error
     } finally {
       await disarmCaptureDownloadSources(state)
-      // Without a selected file there is nothing to save, so paused downloads
-      // are resumed now; otherwise they wait for the plugin's save report.
-      if (result?.captured !== true) {
+      // Without a deliverable selected file there is nothing to save, so paused
+      // downloads are resumed now; otherwise they wait for the plugin's report.
+      if (result?.captured !== true || unwinding) {
         await settleCaptureDownloads(state.ownedDownloads, undefined)
         await withCaptureCleanups(cleanups => { delete cleanups[state.captureId] })
+        settled = true
       }
     }
-    const captureId = await holdCaptureDownloads(state, result.url)
+    const captureId = settled ? undefined : await holdCaptureDownloads(state, result.url)
     return captureId === undefined ? result : { ...result, captureId }
   })
 }
@@ -10126,8 +10370,15 @@ function startConfiguredConnection() {
 }
 
 chrome.runtime.onStartup.addListener(startConfiguredConnection)
-// A worker that restarted resumes any download whose save report is overdue.
-void expireCaptureCleanups().catch(() => {})
+// A worker that restarted (or a browser that reopened) resumes any download
+// whose save report is overdue, then re-arms the alarm an extension reload
+// cleared; the records themselves are in storage.local and survive both.
+void (async () => {
+  // Settle overdue records and re-arm the alarm independently: a transient
+  // storage failure while expiring must not leave the alarm missing.
+  await expireCaptureCleanups().catch(() => {})
+  await ensureCaptureCleanupAlarm().catch(() => {})
+})()
 // On Chrome versions that expose this event, it also covers re-enabling an extension.
 chrome.runtime.onExtensionLoaded?.addListener(startConfiguredConnection)
 
