@@ -265,7 +265,10 @@ describe('dsh_browser_save_file', () => {
       const answer = await pairAndAnswer(context, () => ({ tabId: 7, needsApproval: 'cors-retry', url: 'https://s3.test/a.pdf', retryToken: 't' }))
       const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://s3.test/a.pdf' }, exec())
       assert.equal((await answer()).method, 'page.fetchFile')
-      await assert.rejects(pending, /credentialed request to https:\/\/s3\.test\/a\.pdf\. Nothing was saved/u)
+      // The origin only: a page-supplied URL must not reach tool output.
+      const error = await pending.then(() => undefined, failure => failure)
+      assert.match(error.message, /credentialed request to https:\/\/s3\.test\. Nothing was saved/u)
+      assert.doesNotMatch(error.message, /a\.pdf/u)
       await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
     })
   }
@@ -279,7 +282,7 @@ describe('dsh_browser_save_file', () => {
     const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://shop.test/dl' }, exec())
     await answer()
     await answer()
-    await assert.rejects(pending, /declined the credentialed request to https:\/\/tracker\.test\/x/u)
+    await assert.rejects(pending, /declined the credentialed request to https:\/\/tracker\.test\. Nothing was saved/u)
   })
 
   it('caps the number of redirects', async () => {

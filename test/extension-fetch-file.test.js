@@ -6,7 +6,7 @@ import { afterEach, describe, it } from 'node:test'
 // imported here. fetchFileAsBase64 is self-contained (it is injected into tab
 // frames by chrome.scripting), so its source can be evaluated on its own.
 const source = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
-const match = /async function fetchFileAsBase64\([\s\S]*?\n\}\n/u.exec(source)
+const match = /async function fetchFileAsBase64\([\s\S]*?\r?\n\}\r?\n/u.exec(source)
 assert.ok(match, 'fetchFileAsBase64 is present in background.js')
 const fetchFileAsBase64 = new Function('return ' + match[0])()
 
@@ -15,7 +15,7 @@ const fetchFileAsBase64 = new Function('return ' + match[0])()
  * token helpers, evaluated with stubbed Chrome APIs and the real fetchFileAsBase64.
  */
 function extractFunction(name) {
-  const found = new RegExp('(async )?function ' + name + '\\([\\s\\S]*?\\n\\}\\n', 'u').exec(source)
+  const found = new RegExp('(async )?function ' + name + '\\([\\s\\S]*?\\r?\\n\\}\\r?\\n', 'u').exec(source)
   assert.ok(found, name + ' is present in background.js')
   return found[0]
 }
