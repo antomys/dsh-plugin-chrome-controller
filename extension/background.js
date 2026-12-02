@@ -3,6 +3,7 @@ import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compi
 import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } from './poi.js'
 import { normalizeText, selectElementTarget, validateTargetDeclaration } from './element-target.js'
 import { SENSITIVE_QUERY_KEY, elideDataUrl, sanitizeEvaluationValue } from './evaluation-sanitize.js'
+import { PAGE_ERROR_PREFIX } from './page-content.js'
 
 const AUTHORIZE_PATH = '/dsh-browser-extension/authorize'
 const CONNECT_PATH = '/dsh-browser-extension/connect'
@@ -831,15 +832,24 @@ async function resolveElementTarget(declaration, debuggee) {
     if (!isRecord(collected) || !Array.isArray(collected.candidates)) {
       throw new Error('Chrome returned no element candidates')
     }
-    const { selected, index } = selectElementTarget(collected.candidates, {
-      text,
-      index: declaration.index,
-      matchCount: collected.matchCount,
-      scanned: collected.scanned,
-      truncated: collected.truncated === true,
-      truncatedBy: collected.truncatedBy,
-      limit: collected.limit,
-    })
+    // The ambiguity, no-match and truncation errors list page-supplied labels,
+    // so they are page-authored text too: mark them for the plugin's fence.
+    const { selected, index } = (() => {
+      try {
+        return selectElementTarget(collected.candidates, {
+          text,
+          index: declaration.index,
+          matchCount: collected.matchCount,
+          scanned: collected.scanned,
+          truncated: collected.truncated === true,
+          truncatedBy: collected.truncatedBy,
+          limit: collected.limit,
+        })
+      } catch (error) {
+        if (error instanceof Error) throw new Error(PAGE_ERROR_PREFIX + error.message)
+        throw error
+      }
+    })()
     const element = await targetCommand(() => callRemoteFunction(debuggee, collectionId, READ_TARGET_ELEMENT_FUNCTION,
       [{ value: selected.index }], { objectGroup, returnByValue: false }))
     if (typeof element?.objectId !== 'string') throw staleTargetError('it is no longer in the document')
@@ -1087,7 +1097,7 @@ async function callRemoteFunction(target, objectId, functionDeclaration, args, o
     const detail = response.exceptionDetails.exception?.description
       ?? response.exceptionDetails.text
       ?? 'The selected element could not be inspected'
-    throw new Error(String(detail))
+    throw new Error(PAGE_ERROR_PREFIX + String(detail))
   }
   return response.result
 }
@@ -2843,7 +2853,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       const payload = await runInFrame(tabId, frameId, frameWorkbookValuesPayload,
         [MAX_WORKBOOK_CELLS, MAX_WORKBOOK_RESULT_CHARS, params.address ?? null, params.sheetName ?? null], 'MAIN')
       if (!isRecord(payload)) throw new Error('The frame returned no workbook data')
-      if (typeof payload.error === 'string') throw new Error(payload.error)
+      if (typeof payload.error === 'string') throw new Error(PAGE_ERROR_PREFIX + payload.error)
       return { tabId, frameId, ...payload }
     }
     case 'page.elementWatch': {
@@ -2874,7 +2884,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         clear: params.clear === true,
       }])
       if (!isRecord(payload)) throw new Error('The frame returned no element watch result')
-      if (typeof payload.error === 'string') throw new Error(payload.error)
+      if (typeof payload.error === 'string') throw new Error(PAGE_ERROR_PREFIX + payload.error)
       return { tabId, frameId, action, ...(watchId === undefined ? {} : { watchId }), ...payload }
     }
     case 'page.workbookProbe': {
@@ -2892,7 +2902,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       // returned to DSH contains used-range text or file bytes.
       const wopi = await runInFrame(tabId, frameId, frameWopiContextPayload, [])
       if (!isRecord(wopi)) throw new Error('The frame returned no result')
-      if (typeof wopi.error === 'string') throw new Error(wopi.error)
+      if (typeof wopi.error === 'string') throw new Error(PAGE_ERROR_PREFIX + wopi.error)
       if (typeof wopi.wopisrc !== 'string' || typeof wopi.token !== 'string') {
         throw new Error('The frame has no WOPI context')
       }
@@ -3019,7 +3029,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
             const detail = response.exceptionDetails.exception?.description
               ?? response.exceptionDetails.text
               ?? 'The page element query failed'
-            throw new Error(String(detail))
+            throw new Error(PAGE_ERROR_PREFIX + String(detail))
           }
           const element = response.result?.value
           if (!isRecord(element)) throw new Error('Chrome returned no element state')
@@ -3311,7 +3321,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           const detail = response.exceptionDetails.exception?.description
             ?? response.exceptionDetails.text
             ?? 'The page query could not be evaluated'
-          throw new Error(String(detail))
+          throw new Error(PAGE_ERROR_PREFIX + String(detail))
         }
         if (!isRecord(response.result?.value)) throw new Error('Chrome returned no element matches')
         if (Array.isArray(response.result.value.candidates) && response.result.value.candidates.length > 0) {
@@ -3374,7 +3384,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           const detail = response.exceptionDetails.exception?.description
             ?? response.exceptionDetails.text
             ?? 'JavaScript evaluation failed'
-          throw new Error(String(detail))
+          throw new Error(PAGE_ERROR_PREFIX + String(detail))
         }
         const remote = response.result ?? {}
         if (remote.value !== undefined) {
@@ -3732,7 +3742,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           awaitPromise: true,
         })
         if (response.exceptionDetails !== undefined) {
-          throw new Error(String(response.exceptionDetails.exception?.description
+          throw new Error(PAGE_ERROR_PREFIX + String(response.exceptionDetails.exception?.description
             ?? response.exceptionDetails.text ?? 'The form could not be submitted'))
         }
         const value = isRecord(response.result?.value) ? response.result.value : {}
@@ -7948,7 +7958,7 @@ function frameWopiContextPayload() {
 async function evaluateInFrame(tabId, frameId, expression, maxChars = DEFAULT_EVALUATION_RESULT_CHARS) {
   const payload = await runInFrame(tabId, frameId, frameEvalPayload, [expression])
   if (!isRecord(payload)) throw new Error('The frame returned no result')
-  if (payload.ok !== true) throw new Error(String(payload.error ?? 'Frame evaluation failed'))
+  if (payload.ok !== true) throw new Error(PAGE_ERROR_PREFIX + String(payload.error ?? 'Frame evaluation failed'))
   const value = payload.value
   return { type: typeof value, ...sanitizeEvaluationValue(value, { maxChars }) }
 }
@@ -9821,7 +9831,7 @@ function extractPage(params) {
     if (response.exceptionDetails !== undefined) {
       const detail = response.exceptionDetails.exception?.description
         ?? response.exceptionDetails.text ?? 'Page extraction failed'
-      throw new Error(String(detail))
+      throw new Error(PAGE_ERROR_PREFIX + String(detail))
     }
     const result = response.result?.value
     if (!isRecord(result)) throw new Error('Chrome returned no structured extraction result')
@@ -9849,7 +9859,7 @@ async function fetchFileWithTabSession(params) {
     if (url.startsWith('blob:')) throw new Error('The blob: URL could not be read from this tab. It may have been revoked, or it was created in a frame this tab cannot read (a cross-origin iframe): pass the tabId and frameId of the creating frame, and save before the page revokes it.')
     return { tabId, frameId, needsApproval: 'cors-retry', url, retryToken: issueFetchRetryToken(tabId, url) }
   }
-  if (typeof payload.error === 'string') throw new Error(payload.error)
+  if (typeof payload.error === 'string') throw new Error(PAGE_ERROR_PREFIX + payload.error)
   return { tabId, frameId, ...payload }
 }
 
@@ -9895,7 +9905,7 @@ async function fetchFileApprovedRetry(params) {
     }
     return { tabId, needsApproval: 'redirect', url, status: hop.statusCode, location, retryToken: issueFetchRetryToken(tabId, location) }
   }
-  if (typeof payload.error === 'string') throw new Error(payload.error)
+  if (typeof payload.error === 'string') throw new Error(PAGE_ERROR_PREFIX + payload.error)
   return { tabId, frameId: 0, ...payload }
 }
 
