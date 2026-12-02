@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
+import { SENSITIVE_QUERY_KEY } from '../extension/evaluation-sanitize.js'
 import { DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, parseDomainFilterEntries } from '../extension/origin.js'
 import { BrowserExtensionBridge } from '../lib/bridge.js'
 import { apply } from '../lib/index.js'
@@ -12,7 +13,33 @@ const PAIRING_KEY = 'dsh-plugin-chrome-controller/pairing-code'
 const TRUSTED_HOST = 'dsh.example.ts.net'
 
 /** Minimal plugin context: captures routes and models DSH's /api Host fence. */
-function fakeContext({ bindHost = '127.0.0.1', rejection } = {}) {
+/**
+ * DSH 0.2.3's fence: one isTrustedRequest() that accepts the bind/trusted Hosts
+ * and then requires the Origin to be that same authority. A chrome-extension
+ * Origin can never satisfy the second half, which is why the bridge offers it
+ * only the Host.
+ */
+function trustedRequestFence({ trustedHosts = [TRUSTED_HOST] } = {}) {
+  return {
+    isTrustedRequest(request) {
+      const host = request.headers?.host
+      if (typeof host !== 'string' || host === '') return false
+      const loopback = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?$/iu.test(host)
+      if (!loopback && !trustedHosts.includes(host)) return false
+      const origin = request.headers?.origin
+      if (origin === undefined) return true
+      try { return new URL(origin).host === host } catch { return false }
+    },
+  }
+}
+
+function fakeContext({ bindHost = '127.0.0.1', rejection, connection = {
+  requestRejection: rejection ?? (request => {
+    const host = request.headers.host
+    if (host === TRUSTED_HOST || host === 'localhost:3080' || host === '127.0.0.1:3080') return 401
+    return 403
+  }),
+} } = {}) {
   const routes = new Map()
   const fetchRoutes = new Map()
   const records = new Map()
@@ -34,11 +61,7 @@ function fakeContext({ bindHost = '127.0.0.1', rejection } = {}) {
           return () => fetchRoutes.delete(route.path)
         },
       },
-      requestRejection: rejection ?? (request => {
-        const host = request.headers.host
-        if (host === TRUSTED_HOST || host === 'localhost:3080' || host === '127.0.0.1:3080') return 401
-        return 403
-      }),
+      ...connection,
     },
     credentials: {
       async readRecord(key) { return records.get(key) },
@@ -132,6 +155,50 @@ describe('BrowserExtensionBridge authority admission', () => {
     const denied = await call(context, 'authorize', { host: 'evil.example', body: { pairingCode: code } })
     assert.equal(denied.status, 403)
     assert.equal(denied.headers['access-control-allow-origin'], undefined)
+  })
+
+  it('admits a trusted Host through the DSH 0.2.3 isTrustedRequest fence', async () => {
+    const context = fakeContext({ connection: trustedRequestFence() })
+    bridge = await BrowserExtensionBridge.create(context, { operationTimeoutMs: 5000 })
+    assert.equal((await call(context, 'authorize', { method: 'OPTIONS' })).status, 204)
+    const sessionToken = await connect(context)
+    const result = bridge.request('tabs.list', {})
+    const polled = await call(context, 'poll', { body: { sessionToken } })
+    assert.equal(polled.status, 200)
+    await call(context, 'respond', { body: { sessionToken, id: polled.json.commands[0].id, ok: true, result: { tabs: [] } } })
+    assert.deepEqual(await result, { tabs: [] })
+  })
+
+  it('rejects an untrusted Host through the DSH 0.2.3 fence', async () => {
+    const context = fakeContext({ connection: trustedRequestFence() })
+    bridge = await BrowserExtensionBridge.create(context, { operationTimeoutMs: 1000 })
+    assert.equal((await call(context, 'authorize', { method: 'OPTIONS', host: 'evil.example' })).status, 403)
+    const denied = await call(context, 'authorize', { host: 'evil.example', body: { pairingCode: await pairingCode(context) } })
+    assert.equal(denied.status, 403)
+    assert.equal(denied.headers['access-control-allow-origin'], undefined)
+  })
+
+  it('offers the DSH 0.2.3 fence only the Host header, never the extension Origin', async () => {
+    const seen = []
+    const context = fakeContext({
+      connection: {
+        isTrustedRequest(request) {
+          seen.push({ ...request.headers })
+          return true
+        },
+      },
+    })
+    bridge = await BrowserExtensionBridge.create(context, { operationTimeoutMs: 1000 })
+    assert.equal((await call(context, 'authorize', { method: 'OPTIONS' })).status, 204)
+    assert.deepEqual(seen, [{ host: TRUSTED_HOST }])
+  })
+
+  it('refuses a remote Host when the connection service exposes no fence', async () => {
+    const context = fakeContext({ connection: {} })
+    bridge = await BrowserExtensionBridge.create(context, { operationTimeoutMs: 1000 })
+    const denied = await call(context, 'authorize', { body: { pairingCode: await pairingCode(context) } })
+    assert.equal(denied.status, 403)
+    assert.equal((await call(context, 'authorize', { method: 'OPTIONS', host: '127.0.0.1:3080', remoteAddress: '127.0.0.1' })).status, 204)
   })
 
   it('rejects a trusted Host when the Origin is not a Chrome extension', async () => {
@@ -405,6 +472,7 @@ it('enforces saved URL rules on tab access and same-document navigation', { time
     }]
   }))
   const context = createContext({
+    SENSITIVE_QUERY_KEY,
     AbortController, AbortSignal, URL, DOMAIN_FILTER_KEY, compileDomainFilter,
     chrome: {
       storage: {
@@ -446,6 +514,7 @@ it('unblocks a suspended Chrome command without running the rest of its sequence
   let domainPolicy
   const url = 'https://example.com/form?private=1'
   const context = createContext({
+    SENSITIVE_QUERY_KEY,
     AbortController, AbortSignal, URL, crypto, performance, setTimeout, clearTimeout,
     DOMAIN_FILTER_KEY, compileDomainFilter,
     chrome: {
@@ -594,6 +663,7 @@ async function dropdownFixture({ searchable = false, replaceOnHover = false, com
   if (searchable) option.attributes.hidden = ''
 
   const context = createContext({
+    SENSITIVE_QUERY_KEY,
     AbortController, AbortSignal, crypto, performance, clearTimeout, Event,
     Date: class extends Date { static now() { return now } },
     setTimeout(callback, ms) { return setTimeout(() => { now += ms; callback() }, 0) },
@@ -788,6 +858,7 @@ async function paginationFixture(pages, { links = false, stall = false, replaceN
     elementFromPoint() { return visibleNext },
   }
   const context = createContext({
+    SENSITIVE_QUERY_KEY,
     AbortController, AbortSignal, URL, performance, clearTimeout, document,
     Date: class extends Date { static now() { return now } },
     setTimeout(callback, ms) { return setTimeout(() => { now += ms; callback() }, 0) },
@@ -966,6 +1037,7 @@ async function noteContextFixture(url = 'https://notes.example/settings') {
   const window = {}
   window.top = window
   const context = createContext({
+    SENSITIVE_QUERY_KEY,
     document, window, location: { href: url },
     XPathResult: { FIRST_ORDERED_NODE_TYPE: 9 }, Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
     URL, TextEncoder, crypto, setTimeout, clearTimeout, performance, NOTE_CONTEXT_MATCHING_KEY,
