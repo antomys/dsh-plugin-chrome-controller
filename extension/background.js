@@ -9334,7 +9334,7 @@ async function collectCaptureDownloadBlobs(state) {
     } else {
       recordCaptureDownloadCandidate(state, {
         source: 'url',
-        via: 'blob-anchor',
+        via: 'anchor',
         url,
         contentType: '',
         ...(suggestedFileName === undefined ? {} : { suggestedFileName }),
@@ -9573,7 +9573,11 @@ async function captureDownload(params, signal) {
       }
     }
     const captureId = settled ? undefined : await holdCaptureDownloads(state, result.url)
-    return captureId === undefined ? result : { ...result, captureId }
+    const captured = captureId === undefined ? result : { ...result, captureId }
+    // Report the user's unsafe-downloads opt-in with the captured file, so the
+    // plugin may fall back to an unconfined write only when no sandbox backend
+    // is usable and the user allowed it, exactly as dsh_browser_save_file does.
+    return withUnsafeDownloads(captured)
   })
 }
 

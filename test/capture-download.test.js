@@ -276,7 +276,7 @@ describe('dsh_browser_capture_download', () => {
     assert.deepEqual(await readFile(join(root, '.tmp', 'downloads', 'inv.pdf')), pdf)
   })
 
-  it('never saves unconfined when no sandbox backend is usable', async () => {
+  it('fails closed when no sandbox backend is usable and unsafe downloads is off', async () => {
     context = fakePluginContext({ root, noSandboxBackend: true })
     await apply(context)
     const pdf = Buffer.from('%PDF-1.7 confined')
@@ -284,11 +284,50 @@ describe('dsh_browser_capture_download', () => {
       captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
       contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
       url: 'https://shop.test/a.pdf', sourceOrigin: 'https://shop.test', navigated: false, also: [],
+      unsafeDownloads: false,
     }))
     const pending = tool().execute({ tabId: 7, selector: 'a' }, exec())
     await answer()
     await assert.rejects(pending, /no sandbox backend is usable/u)
     await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
+  })
+
+  it('writes unconfined and reports it when no backend is usable and unsafe downloads is on', async () => {
+    context = fakePluginContext({ root, noSandboxBackend: true })
+    await apply(context)
+    const pdf = Buffer.from('%PDF-1.7 unconfined')
+    const answer = await pairAndAnswer(context, () => ({
+      captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
+      contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
+      url: 'https://shop.test/a.pdf', sourceOrigin: 'https://shop.test', navigated: false, also: [],
+      unsafeDownloads: true,
+    }))
+    const pending = tool().execute({ tabId: 7, selector: 'a' }, exec())
+    await answer()
+    const result = await pending
+    assert.equal(result.saved, true)
+    assert.equal(result.confined, false)
+    assert.equal(result.relativePath, '.tmp/downloads/a.pdf')
+    assert.deepEqual(await readFile(join(root, '.tmp', 'downloads', 'a.pdf')), pdf)
+    // The plugin tried the confined writer before falling back.
+    assert.equal(context.services.sandbox.calls, 2)
+  })
+
+  it('keeps the confined write when a backend is usable even if unsafe downloads is on', async () => {
+    context = fakePluginContext({ root })
+    await apply(context)
+    const pdf = Buffer.from('%PDF-1.7 confined')
+    const answer = await pairAndAnswer(context, () => ({
+      captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
+      contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
+      url: 'https://shop.test/a.pdf', sourceOrigin: 'https://shop.test', navigated: false, also: [],
+      unsafeDownloads: true,
+    }))
+    const pending = tool().execute({ tabId: 7, selector: 'a' }, exec())
+    await answer()
+    const result = await pending
+    assert.equal(result.saved, true)
+    assert.equal(result.confined, true)
   })
 
   it('refuses to save under a read-only session file policy', async () => {

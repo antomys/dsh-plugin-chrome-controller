@@ -113,7 +113,7 @@ describe('selectDownloadCandidate', () => {
   })
 
   it('keeps the recorded order for candidates observed at the same time', () => {
-    const anchor = candidate({ via: 'blob-anchor', url: 'https://shop.test/invoice.pdf', observedAt: 50 })
+    const anchor = candidate({ via: 'anchor', url: 'https://shop.test/invoice.pdf', observedAt: 50 })
     const download = candidate({ via: 'download', url: 'https://shop.test/invoice.pdf', observedAt: 50 })
     const { selected, also } = selectDownloadCandidate([anchor, download])
     assert.equal(selected, anchor)
@@ -466,7 +466,7 @@ const CAPTURE_FUNCTION_NAMES = [
   'loadCaptureDownloadResponseBody', 'armCaptureDownloadSources', 'disarmCaptureDownloadSources',
   'collectCaptureDownloadBlobs', 'collectCaptureDownloadBlob', 'collectCaptureDownloadResponse', 'readCaptureDownloadResponseBytes', 'collectCaptureDownloadTabs',
   'collectCaptureDownloadCandidates', 'chooseCapturedDownload',
-  'capturedDownloadResult', 'captureDownload',
+  'capturedDownloadResult', 'captureDownload', 'unsafeDownloadsAllowed', 'withUnsafeDownloads',
 ]
 
 // The constants the capture code uses, read from background.js itself, so a
@@ -478,7 +478,7 @@ const SHIPPED_CAPTURE_CONSTANTS = [
   'CAPTURE_DOWNLOAD_SPY_READ_MS',
   'MAX_CAPTURE_DOWNLOAD_CANDIDATES', 'MAX_CAPTURE_DOWNLOAD_RESPONSE_BODIES', 'MAX_CAPTURE_DOWNLOAD_NETWORK_BYTES',
   'MAX_CAPTURE_DOWNLOAD_ALSO', 'MAX_FETCH_FILE_BYTES', 'CAPTURE_DOWNLOAD_CLEANUP_WAIT_MS', 'CAPTURE_DOWNLOAD_TAIL_MS',
-  'CAPTURE_CLEANUP_KEY', 'CAPTURE_CLEANUP_ALARM',
+  'CAPTURE_CLEANUP_KEY', 'CAPTURE_CLEANUP_ALARM', 'UNSAFE_DOWNLOADS_SETTINGS_KEY',
 ]
 const TIMING_OVERRIDES = { CAPTURE_DOWNLOAD_POLL_MS: '20', CAPTURE_DOWNLOAD_SPY_READ_MS: '0' }
 
@@ -1480,7 +1480,7 @@ describe('capture download orchestration', () => {
       },
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 250 })
-    assert.deepEqual(result, { captured: false, reason: 'no file within 250 ms', navigated: false, clicked: true })
+    assert.deepEqual(result, { captured: false, reason: 'no file within 250 ms', navigated: false, clicked: true, unsafeDownloads: false })
     assert.equal(environment.calls.commands.includes('Network.getResponseBody'), false)
   })
 
@@ -1489,7 +1489,7 @@ describe('capture download orchestration', () => {
       click: env => env.debuggerEvent('Page.frameNavigated', { frame: { id: '1', url: 'https://shop.test/page' } }),
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 200 })
-    assert.deepEqual(result, { captured: false, reason: 'no file within 200 ms', navigated: true, clicked: true })
+    assert.deepEqual(result, { captured: false, reason: 'no file within 200 ms', navigated: true, clicked: true, unsafeDownloads: false })
   })
 
   it('reads the URL of a tab the click opened and closes it', async () => {
@@ -1670,6 +1670,15 @@ describe('capture download orchestration', () => {
     assert.equal(Buffer.from(result.base64, 'base64').toString(), '%PDF-1.7 fetched')
   })
 
+  it('reports a plain page anchor link as an anchor capture, not a blob', async () => {
+    const environment = createCaptureEnvironment({ click: () => {} })
+    environment.anchors = [{ href: 'https://shop.test/invoice.pdf', download: 'invoice.pdf', at: 5 }]
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
+    assert.equal(result.captured, true)
+    assert.equal(result.via, 'anchor')
+    assert.equal(result.url, 'https://shop.test/invoice.pdf')
+  })
+
   it('accepts a blob download by the anchor name an extension list matches', async () => {
     // The blob: URL ends in a UUID, so only the anchor's download name can show
     // that this is the .zip the caller asked for.
@@ -1773,7 +1782,7 @@ describe('capture download orchestration', () => {
       click: env => env.download({ id: 43, tabId: -1, referrer: '', url: 'https://other.test/unrelated.pdf', mime: 'application/pdf' }),
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 200 })
-    assert.deepEqual(result, { captured: false, reason: 'no file within 200 ms', navigated: false, clicked: true })
+    assert.deepEqual(result, { captured: false, reason: 'no file within 200 ms', navigated: false, clicked: true, unsafeDownloads: false })
   })
 
   it('disarms every source when the click itself fails', async () => {
