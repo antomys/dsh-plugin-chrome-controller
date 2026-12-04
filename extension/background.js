@@ -3805,51 +3805,66 @@ const SCREENSHOT_VIEWPORT_EXPRESSION = '({ width: window.innerWidth, height: win
 /**
  * Read the CSS-pixel viewport while the debugger is attached, so the plugin can
  * report how screenshot pixels map to click coordinates. Best-effort: never
- * fails the screenshot; undefined when neither CDP path answers.
+ * fails the screenshot; undefined when the viewport cannot be read, and the
+ * plugin then says the scale is unavailable.
  *
  * The read runs in an isolated world: page scripts there cannot redefine
  * innerWidth, innerHeight, or devicePixelRatio, so a page cannot skew the
- * ratios that later coordinate clicks rely on. innerWidth is used rather than
- * Page.getLayoutMetrics' cssLayoutViewport because it includes the scrollbar,
- * as the captured image does; the layout metrics, which a page cannot spoof
- * either, are the fallback.
+ * ratios that later coordinate clicks rely on. innerWidth and innerHeight
+ * include the scrollbars, as the captured image does. There is deliberately no
+ * Page.getLayoutMetrics fallback: cssLayoutViewport excludes the scrollbars,
+ * so its numbers would describe a narrower region than the image.
  */
 async function readScreenshotViewport(target) {
-  try {
-    const tree = await debuggerCommand(target, 'Page.getFrameTree')
-    const frameId = tree?.frameTree?.frame?.id
-    if (typeof frameId !== 'string') throw new Error('The page document is unavailable')
-    const world = await debuggerCommand(target, 'Page.createIsolatedWorld', {
-      frameId,
-      worldName: 'dsh-browser-screenshot',
-    })
-    if (!Number.isInteger(world?.executionContextId)) throw new Error('The page document is unavailable')
-    const response = await debuggerCommand(target, 'Runtime.evaluate', {
-      expression: SCREENSHOT_VIEWPORT_EXPRESSION,
-      contextId: world.executionContextId,
-      returnByValue: true,
-    })
-    const value = response?.result?.value
-    if (isRecord(value) && Number.isFinite(value.width) && Number.isFinite(value.height)) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const contextId = await screenshotIsolatedWorld(target)
+      const response = await debuggerCommand(target, 'Runtime.evaluate', {
+        expression: SCREENSHOT_VIEWPORT_EXPRESSION,
+        contextId,
+        returnByValue: true,
+      })
+      const value = response?.result?.value
+      if (!isRecord(value) || !Number.isFinite(value.width) || !Number.isFinite(value.height)) return undefined
       return {
         width: value.width,
         height: value.height,
         ...(Number.isFinite(value.devicePixelRatio) ? { devicePixelRatio: value.devicePixelRatio } : {}),
       }
+    } catch {
+      // A cached world can outlive its document between the frame-tree read
+      // and the evaluation; drop it and build a fresh one once.
+      screenshotWorlds.delete(target)
     }
-  } catch {
-    // Fall back to layout metrics.
-  }
-  try {
-    const metrics = await debuggerCommand(target, 'Page.getLayoutMetrics')
-    const viewport = metrics?.cssLayoutViewport
-    if (isRecord(viewport) && Number.isFinite(viewport.clientWidth) && Number.isFinite(viewport.clientHeight)) {
-      return { width: viewport.clientWidth, height: viewport.clientHeight }
-    }
-  } catch {
-    // No viewport information; the screenshot is still returned.
   }
   return undefined
+}
+
+/**
+ * One isolated world per debugger target and document. A world belongs to one
+ * document, so the cache is keyed by the main frame's loaderId and replaced
+ * after a navigation; it is dropped with the target object when the debugger
+ * detaches. This keeps repeated screenshots from piling up worlds.
+ */
+const screenshotWorlds = new WeakMap()
+
+async function screenshotIsolatedWorld(target) {
+  const tree = await debuggerCommand(target, 'Page.getFrameTree')
+  const frame = tree?.frameTree?.frame
+  if (typeof frame?.id !== 'string') throw new Error('The page document is unavailable')
+  const cached = screenshotWorlds.get(target)
+  if (cached !== undefined && typeof frame.loaderId === 'string' && cached.loaderId === frame.loaderId) {
+    return cached.contextId
+  }
+  const world = await debuggerCommand(target, 'Page.createIsolatedWorld', {
+    frameId: frame.id,
+    worldName: 'dsh-browser-screenshot',
+  })
+  if (!Number.isInteger(world?.executionContextId)) throw new Error('The page document is unavailable')
+  if (typeof frame.loaderId === 'string') {
+    screenshotWorlds.set(target, { loaderId: frame.loaderId, contextId: world.executionContextId })
+  }
+  return world.executionContextId
 }
 
 async function getDomainFilter() {
