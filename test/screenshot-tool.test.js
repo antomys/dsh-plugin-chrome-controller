@@ -83,7 +83,7 @@ describe('dsh_browser_screenshot', () => {
     assert.deepEqual(result, JSON.parse(JSON.stringify(result)))
   })
 
-  it('keeps the stored image when the route sends it unchanged', async () => {
+  it('keeps the stored image and still warns of a resize when the route target does not shrink it', async () => {
     const attachments = fakeAttachments({ stored: { width: 1280, height: 720 } })
     const result = await screenshot({
       attachments,
@@ -92,7 +92,8 @@ describe('dsh_browser_screenshot', () => {
     })
     assert.equal(result.attachment.attachmentId, 'stored-1')
     assert.equal(attachments.saved.length, 1)
-    assert.match(result.text, /one image pixel is one CSS px/u)
+    // The adapter may still shrink it in its own request path, so no delivery claim.
+    assert.match(result.text, /\(DSH may resize the image before you see it\): one image pixel is one CSS px/u)
   })
 
   it('reports the stored size and warns of a resize when the model route is unknown', async () => {
@@ -113,6 +114,7 @@ describe('dsh_browser_screenshot', () => {
       reply: () => ({ tabId: 7, data: png(1280, 720).toString('base64'), mimeType: 'image/png' }),
     })
     assert.equal(result.attachment.attachmentId, 'stored-1')
+    assert.doesNotMatch(result.text, /This image is/u)
     assert.match(result.text, /^Screenshot of Chrome tab 7\. Scale unavailable: .*Click by selector, XPath, or text/u)
   })
 })
