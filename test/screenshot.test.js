@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { describe, it } from 'node:test'
-import { pngDimensions, screenshotScaleNote } from '../lib/screenshot.js'
+import { SCREENSHOT_SCALE_UNAVAILABLE, pngDimensions, screenshotScaleNote } from '../lib/screenshot.js'
 
 // A real 1×1 transparent PNG, to prove the reader works on genuine bytes.
 const ONE_PIXEL_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
@@ -62,36 +62,53 @@ describe('pngDimensions', () => {
 })
 
 describe('screenshotScaleNote', () => {
-  it('reports the viewport and the factor for a downscaled screenshot', () => {
+  it('states separate x and y ratios from the exact dimensions of the image the model receives', () => {
+    // The smoke-test numbers: 125% zoom on a 150% display, DSH resized the PNG to 1880×2229.
     assert.equal(
-      screenshotScaleNote({ viewport: { width: 2130, height: 1263, devicePixelRatio: 2 }, pngWidth: 4260, pngHeight: 2526 }),
-      'Viewport 2130×1263 CSS px; the returned PNG is 4260×2526 px, so multiply image coordinates by 0.5 before clicking.'
-        + ' That factor applies to the PNG as returned by this tool; the harness may downscale the image further.',
+      screenshotScaleNote({ viewport: { width: 1022, height: 1212 }, image: { width: 1880, height: 2229 }, delivered: true }),
+      'This image is 1880×2229 px and shows a viewport of 1022×1212 CSS px.'
+        + ' For a coordinate click, CSS x = image x × 0.5436 and CSS y = image y × 0.5437.'
+        + ' If the image you see is not 1880×2229 px, use CSS x = image x × 1022 / image width and CSS y = image y × 1212 / image height.',
     )
   })
 
-  it('rounds the factor to a readable number', () => {
-    assert.match(screenshotScaleNote({ viewport: { width: 1440, height: 900 }, pngWidth: 3000, pngHeight: 1875 }), /multiply image coordinates by 0\.48 before clicking/u)
-    assert.match(screenshotScaleNote({ viewport: { width: 1500, height: 900 }, pngWidth: 1000, pngHeight: 600 }), /multiply image coordinates by 1\.5 before clicking/u)
+  it('keeps the click point within one CSS px across a wide image', () => {
+    const viewport = { width: 2130, height: 1263 }
+    const image = { width: 7999, height: 4743 }
+    const note = screenshotScaleNote({ viewport, image, delivered: true })
+    const [, x, y] = /CSS x = image x × (\d+(?:\.\d+)?) and CSS y = image y × (\d+(?:\.\d+)?)/u.exec(note)
+    assert.ok(Math.abs(image.width * Number(x) - viewport.width) < 1)
+    assert.ok(Math.abs(image.height * Number(y) - viewport.height) < 1)
   })
 
-  it('mentions the PNG width when its height is unknown', () => {
-    const note = screenshotScaleNote({ viewport: { width: 1200, height: 800 }, pngWidth: 2400 })
-    assert.match(note, /the returned PNG is 2400 px wide, so multiply image coordinates by 0\.5 before clicking/u)
+  it('warns that DSH may resize the image when the delivered size is unknown', () => {
+    const note = screenshotScaleNote({ viewport: { width: 1200, height: 800 }, image: { width: 2400, height: 1600 } })
+    assert.match(note, /^This image is 2400×1600 px and shows a viewport of 1200×800 CSS px \(DSH may resize the image before you see it\)\./u)
+    assert.match(note, /CSS x = image x × 0\.5 and CSS y = image y × 0\.5\./u)
+    assert.match(note, /use CSS x = image x × 1200 \/ image width and CSS y = image y × 800 \/ image height\.$/u)
   })
 
-  it('produces no note for missing or nonsensical input', () => {
+  it('says one image pixel is one CSS px when the sizes match', () => {
+    assert.match(
+      screenshotScaleNote({ viewport: { width: 1280, height: 720 }, image: { width: 1280, height: 720 }, delivered: true }),
+      /CSS px: one image pixel is one CSS px for coordinate clicks\./u,
+    )
+  })
+
+  it('says the scale is unavailable for missing or nonsensical input', () => {
     for (const input of [
       undefined,
       {},
-      { viewport: undefined, pngWidth: 4260 },
-      { viewport: { width: 0, height: 1263 }, pngWidth: 4260 },
-      { viewport: { width: 2130, height: 1263 }, pngWidth: 0 },
-      { viewport: { width: 2130, height: 1263 }, pngWidth: '4260' },
-      { viewport: { width: Number.NaN, height: 1263 }, pngWidth: 4260 },
+      { viewport: undefined, image: { width: 4260, height: 2526 } },
+      { viewport: { width: 0, height: 1263 }, image: { width: 4260, height: 2526 } },
+      { viewport: { width: 2130, height: 1263 }, image: { width: 0, height: 2526 } },
+      { viewport: { width: 2130, height: 1263 }, image: { width: '4260', height: 2526 } },
+      { viewport: { width: 2130, height: 1263 }, image: { width: 4260 } },
+      { viewport: { width: Number.NaN, height: 1263 }, image: { width: 4260, height: 2526 } },
     ]) {
-      assert.equal(screenshotScaleNote(input), undefined, JSON.stringify(input))
+      assert.equal(screenshotScaleNote(input), SCREENSHOT_SCALE_UNAVAILABLE, JSON.stringify(input))
     }
+    assert.match(SCREENSHOT_SCALE_UNAVAILABLE, /Click by selector, XPath, or text/u)
   })
 })
 
@@ -101,13 +118,13 @@ describe('screenshotScaleNote', () => {
 const source = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
 
 function extractFunction(name) {
-  const found = new RegExp('(async )?function ' + name + '\\([\\s\\S]*?\\n\\}\\n', 'u').exec(source)
+  const found = new RegExp('(async )?function ' + name + '\\([\\s\\S]*?\\r?\\n\\}\\r?\\n', 'u').exec(source)
   assert.ok(found, name + ' is present in background.js')
   return found[0]
 }
 
 function loadViewportReader(debuggerCommand) {
-  const constant = /const SCREENSHOT_VIEWPORT_EXPRESSION = [^\n]+\n/u.exec(source)
+  const constant = /const SCREENSHOT_VIEWPORT_EXPRESSION = [^\r\n]+\r?\n/u.exec(source)
   assert.ok(constant, 'SCREENSHOT_VIEWPORT_EXPRESSION is present in background.js')
   const body = [constant[0], extractFunction('readScreenshotViewport'), 'return readScreenshotViewport'].join('\n')
   const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -115,24 +132,58 @@ function loadViewportReader(debuggerCommand) {
 }
 
 describe('extension readScreenshotViewport', () => {
-  it('reads innerWidth, innerHeight, and devicePixelRatio from the page', async () => {
-    const readViewport = loadViewportReader(async (_target, method) => {
+  const ISOLATED_CONTEXT = 41
+
+  /** Answer the isolated-world setup, then hand the rest to `respond`. */
+  function cdp(respond, calls = []) {
+    return async (_target, method, params) => {
+      calls.push({ method, params })
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } }
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: ISOLATED_CONTEXT }
+      return respond(method, params)
+    }
+  }
+
+  it('reads innerWidth, innerHeight, and devicePixelRatio in an isolated world, out of page scripts\' reach', async () => {
+    const calls = []
+    const readViewport = loadViewportReader(cdp(method => {
       assert.equal(method, 'Runtime.evaluate')
       return { result: { value: { width: 2130, height: 1263, devicePixelRatio: 1.25 } } }
-    })
+    }, calls))
     assert.deepEqual(await readViewport({ tabId: 7 }), { width: 2130, height: 1263, devicePixelRatio: 1.25 })
+    assert.deepEqual(calls.find(call => call.method === 'Page.createIsolatedWorld').params, { frameId: 'main', worldName: 'dsh-browser-screenshot' })
+    assert.equal(calls.find(call => call.method === 'Runtime.evaluate').params.contextId, ISOLATED_CONTEXT)
+  })
+
+  it('never evaluates in the page\'s main world, even when the isolated world cannot be created', async () => {
+    const calls = []
+    const readViewport = loadViewportReader(async (_target, method, params) => {
+      calls.push({ method, params })
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } }
+      if (method === 'Page.createIsolatedWorld') throw new Error('Cannot create isolated world')
+      if (method === 'Page.getLayoutMetrics') return { cssLayoutViewport: { clientWidth: 1200, clientHeight: 800 } }
+      throw new Error('unexpected ' + method)
+    })
+    assert.deepEqual(await readViewport({ tabId: 7 }), { width: 1200, height: 800 })
+    assert.equal(calls.some(call => call.method === 'Runtime.evaluate'), false)
   })
 
   it('falls back to Page.getLayoutMetrics when evaluation fails', async () => {
-    const readViewport = loadViewportReader(async (_target, method) => {
+    const readViewport = loadViewportReader(cdp(method => {
       if (method === 'Runtime.evaluate') throw new Error('Runtime is unavailable')
       return { cssLayoutViewport: { clientWidth: 1200, clientHeight: 800 } }
-    })
+    }))
     assert.deepEqual(await readViewport({ tabId: 7 }), { width: 1200, height: 800 })
   })
 
   it('returns undefined rather than failing the screenshot when neither path answers', async () => {
     const readViewport = loadViewportReader(async () => { throw new Error('debugger detached') })
     assert.equal(await readViewport({ tabId: 7 }), undefined)
+  })
+
+  it('is extracted the same way from a CRLF checkout', () => {
+    const crlf = source.replace(/\r?\n/gu, '\r\n')
+    assert.ok(new RegExp('(async )?function readScreenshotViewport\\([\\s\\S]*?\\r?\\n\\}\\r?\\n', 'u').test(crlf))
+    assert.ok(/const SCREENSHOT_VIEWPORT_EXPRESSION = [^\r\n]+\r?\n/u.test(crlf))
   })
 })

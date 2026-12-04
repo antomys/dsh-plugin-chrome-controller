@@ -3806,11 +3806,27 @@ const SCREENSHOT_VIEWPORT_EXPRESSION = '({ width: window.innerWidth, height: win
  * Read the CSS-pixel viewport while the debugger is attached, so the plugin can
  * report how screenshot pixels map to click coordinates. Best-effort: never
  * fails the screenshot; undefined when neither CDP path answers.
+ *
+ * The read runs in an isolated world: page scripts there cannot redefine
+ * innerWidth, innerHeight, or devicePixelRatio, so a page cannot skew the
+ * ratios that later coordinate clicks rely on. innerWidth is used rather than
+ * Page.getLayoutMetrics' cssLayoutViewport because it includes the scrollbar,
+ * as the captured image does; the layout metrics, which a page cannot spoof
+ * either, are the fallback.
  */
 async function readScreenshotViewport(target) {
   try {
+    const tree = await debuggerCommand(target, 'Page.getFrameTree')
+    const frameId = tree?.frameTree?.frame?.id
+    if (typeof frameId !== 'string') throw new Error('The page document is unavailable')
+    const world = await debuggerCommand(target, 'Page.createIsolatedWorld', {
+      frameId,
+      worldName: 'dsh-browser-screenshot',
+    })
+    if (!Number.isInteger(world?.executionContextId)) throw new Error('The page document is unavailable')
     const response = await debuggerCommand(target, 'Runtime.evaluate', {
       expression: SCREENSHOT_VIEWPORT_EXPRESSION,
+      contextId: world.executionContextId,
       returnByValue: true,
     })
     const value = response?.result?.value
