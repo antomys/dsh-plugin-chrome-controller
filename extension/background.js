@@ -3783,7 +3783,13 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           })
           if (typeof response.data !== 'string') throw new Error('Chrome returned no screenshot data')
           debuggerTargetsNeedingFreshCoordinates.delete(target)
-          return { tabId, data: response.data, mimeType: 'image/png' }
+          const viewport = await readScreenshotViewport(target)
+          return {
+            tabId,
+            data: response.data,
+            mimeType: 'image/png',
+            ...(viewport === undefined ? {} : { viewport }),
+          }
         })
       } finally {
         await sendOverlayControl(tabId, 'DSH_CURSOR_SHOW')
@@ -3792,6 +3798,73 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     default:
       throw new Error('Unsupported Chrome browser operation: ' + method)
   }
+}
+
+const SCREENSHOT_VIEWPORT_EXPRESSION = '({ width: window.innerWidth, height: window.innerHeight, devicePixelRatio: window.devicePixelRatio })'
+
+/**
+ * Read the CSS-pixel viewport while the debugger is attached, so the plugin can
+ * report how screenshot pixels map to click coordinates. Best-effort: never
+ * fails the screenshot; undefined when the viewport cannot be read, and the
+ * plugin then says the scale is unavailable.
+ *
+ * The read runs in an isolated world: page scripts there cannot redefine
+ * innerWidth, innerHeight, or devicePixelRatio, so a page cannot skew the
+ * ratios that later coordinate clicks rely on. innerWidth and innerHeight
+ * include the scrollbars, as the captured image does. There is deliberately no
+ * Page.getLayoutMetrics fallback: cssLayoutViewport excludes the scrollbars,
+ * so its numbers would describe a narrower region than the image.
+ */
+async function readScreenshotViewport(target) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const contextId = await screenshotIsolatedWorld(target)
+      const response = await debuggerCommand(target, 'Runtime.evaluate', {
+        expression: SCREENSHOT_VIEWPORT_EXPRESSION,
+        contextId,
+        returnByValue: true,
+      })
+      const value = response?.result?.value
+      if (!isRecord(value) || !Number.isFinite(value.width) || !Number.isFinite(value.height)) return undefined
+      return {
+        width: value.width,
+        height: value.height,
+        ...(Number.isFinite(value.devicePixelRatio) ? { devicePixelRatio: value.devicePixelRatio } : {}),
+      }
+    } catch {
+      // A cached world can outlive its document between the frame-tree read
+      // and the evaluation; drop it and build a fresh one once.
+      screenshotWorlds.delete(target)
+    }
+  }
+  return undefined
+}
+
+/**
+ * One isolated world per debugger target and document. A world belongs to one
+ * document, so the cache is keyed by the main frame's loaderId and replaced
+ * after a navigation; it is dropped with the target object when the debugger
+ * detaches. This keeps repeated screenshots from piling up worlds.
+ */
+const screenshotWorlds = new WeakMap()
+
+async function screenshotIsolatedWorld(target) {
+  const tree = await debuggerCommand(target, 'Page.getFrameTree')
+  const frame = tree?.frameTree?.frame
+  if (typeof frame?.id !== 'string') throw new Error('The page document is unavailable')
+  const cached = screenshotWorlds.get(target)
+  if (cached !== undefined && typeof frame.loaderId === 'string' && cached.loaderId === frame.loaderId) {
+    return cached.contextId
+  }
+  const world = await debuggerCommand(target, 'Page.createIsolatedWorld', {
+    frameId: frame.id,
+    worldName: 'dsh-browser-screenshot',
+  })
+  if (!Number.isInteger(world?.executionContextId)) throw new Error('The page document is unavailable')
+  if (typeof frame.loaderId === 'string') {
+    screenshotWorlds.set(target, { loaderId: frame.loaderId, contextId: world.executionContextId })
+  }
+  return world.executionContextId
 }
 
 async function getDomainFilter() {
