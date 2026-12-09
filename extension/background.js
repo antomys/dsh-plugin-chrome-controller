@@ -179,6 +179,9 @@ const MAX_OWNED_DOWNLOADS = 500
 const ownedDownloadIds = new Set()
 const blockedDownloads = new Map()
 let downloadOwnershipHydrated = false
+// Set when an ownership write was skipped or failed; the next successful load re-saves.
+let downloadOwnershipResave = false
+let downloadOwnershipReadError = ''
 let downloadOwnershipPromise = undefined
 let downloadOwnershipQueue = Promise.resolve()
 
@@ -2733,7 +2736,8 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           let closed = true
           await chrome.tabs.remove(created.id).catch(() => { closed = false })
           try {
-            requireTabDomainAccess(policy, latest)
+            // A blank tab's own URL is not the reason; its refused pending URL is.
+            requireTabDomainAccess(policy, isBlankTabUrl(latest.url) && latest.pendingUrl ? { url: latest.pendingUrl } : latest)
           } catch (policyError) {
             if (closed) throw policyError
             throw new Error(policyError.message + ' Tab ' + String(created.id) + ' could not be closed.')
@@ -10942,11 +10946,15 @@ async function fetchFileAsBase64(url, maxBytes, via, redirect = 'follow') {
  * Merge the owned and blocked download ids saved in chrome.storage.session.
  * A failed read is not cached, so the next event or call retries it; only a
  * browser without session storage at all falls back to in-memory tracking.
+ * After a write was skipped or failed, the first successful load queues one
+ * re-save, so ids and blocked reasons kept in memory reach the store.
  * @returns {Promise<boolean>} whether ownership is known from storage.
  */
 function loadDownloadOwnership() {
   if (downloadOwnershipPromise === undefined) {
     downloadOwnershipPromise = (async () => {
+      // Yield first: a synchronous throw below must clear the promise after it was stored.
+      await null
       if (typeof chrome.storage?.session?.get !== 'function') {
         downloadOwnershipHydrated = true
         return true
@@ -10970,20 +10978,37 @@ function loadDownloadOwnership() {
         }
         downloadOwnershipHydrated = true
         return true
-      } catch {
+      } catch (error) {
+        downloadOwnershipReadError = error instanceof Error ? error.message : String(error)
         downloadOwnershipPromise = undefined
         return false
       }
     })()
   }
-  return downloadOwnershipPromise
+  const loading = downloadOwnershipPromise
+  if (downloadOwnershipResave) {
+    // Queued once hydration has settled: persistDownloadOwnership awaits this load itself.
+    void loading.then(loaded => {
+      if (!loaded || !downloadOwnershipResave) return
+      downloadOwnershipResave = false
+      void persistDownloadOwnership()
+    })
+  }
+  return loading
 }
 
-function persistDownloadOwnership() {
+/**
+ * Save owned and blocked download ids to chrome.storage.session. A skipped or
+ * failed write is remembered and retried by the next successful load.
+ * @param {number} [downloadId] - the download that changed, named in a warning.
+ */
+function persistDownloadOwnership(downloadId = undefined) {
+  const forDownload = downloadId === undefined ? '' : ' for download ' + String(downloadId)
   downloadOwnershipQueue = downloadOwnershipQueue.then(async () => {
     // Writing without the stored ids would erase the ownership a previous worker saved.
     if (!await loadDownloadOwnership()) {
-      console.warn('Could not save download ownership: session storage could not be read')
+      downloadOwnershipResave = true
+      console.warn('Could not save download ownership' + forDownload + ': session storage could not be read: ' + downloadOwnershipReadError)
       return
     }
     try {
@@ -10991,33 +11016,40 @@ function persistDownloadOwnership() {
         [OWNED_DOWNLOADS_KEY]: [...ownedDownloadIds],
         [BLOCKED_DOWNLOADS_KEY]: Object.fromEntries(blockedDownloads),
       })
-    } catch {
-      console.warn('Could not save download ownership to session storage')
+    } catch (error) {
+      downloadOwnershipResave = true
+      console.warn('Could not save download ownership' + forDownload + ' to session storage: '
+        + (error instanceof Error ? error.message : String(error)))
     }
   })
   return downloadOwnershipQueue
 }
 
 /**
- * Whether this extension started a download. The record in session storage
- * decides; while it cannot be read, Chrome's own byExtensionId does, so the
- * redirect check still runs for our downloads and never for anyone else's.
+ * Whether this extension started a download: its id is in the stored or
+ * in-memory record, or Chrome's own byExtensionId names this extension
+ * (startDownload is the only caller of chrome.downloads.download). The second
+ * source covers a record that is unreadable or lost an id to a failed write.
  * @param {number} downloadId - Chrome download id.
  * @param {object} [item] - the DownloadItem, when the caller already has it.
- * @returns {Promise<{ owned: boolean, known: boolean }>} known is false while storage is unreadable.
+ * @returns {Promise<{ owned: boolean, known: boolean }>} known is false when
+ *   storage was unreadable and the lookup could not establish ownership either.
  */
 async function downloadOwnership(downloadId, item = undefined) {
-  if (await loadDownloadOwnership()) return { owned: ownedDownloadIds.has(downloadId), known: true }
-  if (ownedDownloadIds.has(downloadId)) return { owned: true, known: false }
+  const loaded = await loadDownloadOwnership()
+  if (ownedDownloadIds.has(downloadId)) return { owned: true, known: true }
   let record = item
   if (typeof record?.byExtensionId !== 'string') {
     try {
       [record] = await chrome.downloads.search({ id: downloadId })
-    } catch {
+    } catch (error) {
+      console.warn('Could not look up download ' + String(downloadId) + ' to check its owner: '
+        + (error instanceof Error ? error.message : String(error)))
       record = undefined
     }
   }
-  return { owned: record?.byExtensionId === chrome.runtime.id, known: false }
+  if (record?.byExtensionId === chrome.runtime.id) return { owned: true, known: true }
+  return { owned: false, known: loaded }
 }
 
 /** The refusal for a download not known to be ours, saying when ownership could not be read. */
@@ -11034,7 +11066,7 @@ async function recordOwnedDownloadId(downloadId) {
   }
   ownedDownloadIds.add(downloadId)
   blockedDownloads.delete(downloadId)
-  await persistDownloadOwnership()
+  await persistDownloadOwnership(downloadId)
 }
 
 function formatBlockedDownloadError(blocked) {
@@ -11093,16 +11125,16 @@ async function enforceOwnedDownloadPolicy(item, policy = undefined) {
   }
   const blocked = { reason, cleanupFailed }
   blockedDownloads.set(item.id, blocked)
-  await persistDownloadOwnership()
+  await persistDownloadOwnership(item.id)
   return blocked
 }
 
 async function handleOwnedDownloadChanged(delta) {
   if (!isRecord(delta) || !Number.isSafeInteger(delta.id)) return
-  if (!(await downloadOwnership(delta.id)).owned) return
   const changedUrl = delta.finalUrl?.current ?? delta.url?.current
   const completed = delta.state?.current === 'complete'
   if (changedUrl === undefined && !completed) return
+  if (!(await downloadOwnership(delta.id)).owned) return
   let item = {
     id: delta.id,
     url: delta.url?.current,
@@ -11379,7 +11411,7 @@ chrome.downloads?.onChanged?.addListener(delta => {
 })
 chrome.downloads?.onDeterminingFilename?.addListener((item, suggest) => {
   if (!isRecord(item) || !Number.isSafeInteger(item.id)) return
-  if (downloadOwnershipHydrated && !ownedDownloadIds.has(item.id)) return
+  if (downloadOwnershipHydrated && !ownedDownloadIds.has(item.id) && item.byExtensionId !== chrome.runtime.id) return
   void (async () => {
     if ((await downloadOwnership(item.id, item)).owned) await enforceOwnedDownloadPolicy(item)
   })().catch(() => {}).finally(() => {
