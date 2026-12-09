@@ -1929,6 +1929,32 @@ describe('capture download orchestration', () => {
     const timedOut = await quiet.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 50 }, undefined, policy)
     assert.equal(timedOut.reason, 'no file within 50 ms')
     assert.equal('refusedByPolicy' in timedOut, false)
+
+    // A refused download larger than the fetch cap is still discarded and counted.
+    const large = createCaptureEnvironment({
+      click: env => env.tabDownload({ id: 74, url: 'https://blocked.test/huge.zip', mime: 'application/zip', fileSize: 11 * 1024 * 1024 }),
+    })
+    const largeResult = await large.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 150 }, undefined, policy)
+    assert.equal(largeResult.refusedByPolicy, 1)
+    assert.equal(largeResult.reason, 'the download was refused by Site Access or the DSH Web block')
+    assert.deepEqual(large.calls.cancelled, [74])
+    assert.deepEqual(large.calls.erased, [74])
+
+    // Ordinary page traffic from a denied host is not a refusal of the click's file.
+    const pixel = createCaptureEnvironment({
+      click: env => {
+        env.debuggerEvent('Network.responseReceived', {
+          requestId: 'p1', type: 'Image',
+          response: { url: 'https://analytics.other.test/pixel.gif', status: 200, mimeType: 'image/gif', headers: { 'content-type': 'image/gif' } },
+        })
+        env.debuggerEvent('Network.loadingFinished', { requestId: 'p1', encodedDataLength: 43 })
+      },
+    })
+    pixel.responseBody({ body: Buffer.from('GIF89a').toString('base64'), base64Encoded: true })
+    const pixelResult = await pixel.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 150 }, undefined, policy)
+    assert.equal(pixelResult.captured, false)
+    assert.equal(pixelResult.reason, 'no file within 150 ms')
+    assert.equal('refusedByPolicy' in pixelResult, false)
   })
 
   it('leaves an unrelated download that arrives during the tail untouched', async () => {

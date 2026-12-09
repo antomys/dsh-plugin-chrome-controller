@@ -39,6 +39,7 @@ async function loadBackgroundHarness({
   localValues = {},
   timerScale = 1,
   tabCreateImpl,
+  tabRemoveImpl,
 } = {}) {
   const source = await (await import('node:fs/promises')).readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
   const body = source.slice(0, source.indexOf('chrome.runtime.onInstalled.addListener'))
@@ -69,6 +70,7 @@ async function loadBackgroundHarness({
   const scriptingCalls = []
   const debuggerAttachCalls = []
   const localStore = new Map(Object.entries(localValues))
+  const consoleWarnings = []
 
   const makeListenerSet = list => ({
     addListener(fn) { list.push(fn) },
@@ -87,6 +89,7 @@ async function loadBackgroundHarness({
     PAGE_ERROR_PREFIX,
     AbortController, AbortSignal, URL, TextEncoder, TextDecoder, ReadableStream, Headers, Response,
     crypto, performance, clearTimeout,
+    console: { ...console, warn: (...args) => { consoleWarnings.push(args.join(' ')) } },
     setTimeout: timerScale === 1 ? setTimeout : (fn, ms, ...args) => setTimeout(fn, (ms ?? 0) * timerScale, ...args),
     btoa, atob, fetch: fetchImpl ?? (async () => new Response('ok')),
     self: { location: { origin: 'chrome-extension://' + 'a'.repeat(32) } },
@@ -143,7 +146,11 @@ async function loadBackgroundHarness({
           if (props?.url) tabMap.set(id, { ...tab, url: props.url, status: 'complete' })
           return tabMap.get(id)
         },
-        async remove(id) { removedTabs.push(id); tabMap.delete(id) },
+        async remove(id) {
+          if (tabRemoveImpl) return tabRemoveImpl(id)
+          removedTabs.push(id)
+          tabMap.delete(id)
+        },
       },
       windows: { async update() {} },
       webNavigation: {
@@ -221,7 +228,7 @@ async function loadBackgroundHarness({
     api, downloads, cancelledDownloads, erasedDownloads, removedFiles, removedTabs, activatedTabs,
     scriptingCalls, debuggerAttachCalls, runtimeListeners, debuggerEventListeners,
     tabCreatedListeners, tabUpdatedListeners, downloadCreatedListeners, downloadChangedListeners, downloadDeterminingListeners,
-    tabMap, sessionStore,
+    tabMap, sessionStore, consoleWarnings,
   }
 }
 
@@ -350,9 +357,10 @@ describe('DSH origin hard-deny, scheme allowlist & tab lifecycle checks', () => 
   })
 
   it('tabs.open closes a new tab that ended on DSH Web and names the tab it leaves open on other failures', async () => {
-    const openWith = (landed, timerScale = 1, domainFilter = undefined) => loadBackgroundHarness({
+    const openWith = (landed, timerScale = 1, domainFilter = undefined, extra = {}) => loadBackgroundHarness({
       timerScale,
       ...(domainFilter === undefined ? {} : { domainFilter }),
+      ...extra,
       tabCreateImpl: ({ url }, tabMap) => {
         const tab = { id: 99, url, status: 'loading', ...landed }
         tabMap.set(99, tab)
@@ -395,6 +403,20 @@ describe('DSH origin hard-deny, scheme allowlist & tab lifecycle checks', () => 
     const slowAllowed = await openWith({ status: 'loading' }, 0.001, whitelist)
     await assert.rejects(slowAllowed.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }), /^Error: Tab 99 was opened, but Navigation did not finish/u)
     assert.deepEqual(slowAllowed.removedTabs, [])
+
+    // The refused tab cannot be closed: the policy error says so.
+    const stuck = await openWith({ url: 'https://blocked.test/landing', status: 'complete' }, 1, whitelist, {
+      tabRemoveImpl: async () => { throw new Error('Tabs cannot be edited right now') },
+    })
+    await assert.rejects(stuck.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }),
+      /^Error: Blocked by the browser domain filter \(whitelist\)\..* Tab 99 could not be closed\.$/u)
+
+    // The tab is already gone: the original error, without naming a tab that does not exist.
+    const gone = await loadBackgroundHarness({ tabCreateImpl: ({ url }) => ({ id: 99, url, status: 'loading' }) })
+    await assert.rejects(gone.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }), error => {
+      assert.equal(error.message, 'No tab 99')
+      return true
+    })
   })
 
   it('blocks DSH Web URLs in plugin tools before contacting the extension', async () => {
@@ -531,10 +553,15 @@ describe('page.workbookFile, dsh_browser_workbook_file & dsh_browser_workbook_va
       endlessCalls++
       return new Response(new ReadableStream({ start() {} }), { status: 200 })
     }, scale)
-    const endlessStarted = Date.now()
-    await assert.rejects(endless.api.fetchWorkbookFile(1, 5, await endless.api.getDomainFilter()), /timed out/u)
+    // Raced against a real timer, so a missing body timer fails here instead of hanging the file.
+    let guardTimer
+    const guard = new Promise((_resolve, reject) => { guardTimer = setTimeout(() => reject(new Error('the body read was never cut off')), 5_000) })
+    await assert.rejects(Promise.race([endless.api.fetchWorkbookFile(1, 5, await endless.api.getDomainFilter()), guard]).finally(() => clearTimeout(guardTimer)), /request timed out/u)
     assert.equal(endlessCalls, 2)
-    assert.ok(Date.now() - endlessStarted < 5_000)
+
+    // Network errors are reported as such, not as "status 0".
+    const offline = await workbookHarness(async () => { throw new TypeError('Failed to fetch') })
+    await assert.rejects(offline.api.fetchWorkbookFile(1, 5, await offline.api.getDomainFilter()), /^Error: WOPI\/ExcelRest request failed: .*Failed to fetch$/u) // the TypeError is from another realm here
 
     // The caller's abort ends the whole chain promptly (real 8 s budget here).
     let abortCalls = 0
@@ -1241,20 +1268,54 @@ describe('Download redirect enforcement & MV3 session persistence (Blocking #2, 
     assert.deepEqual(b.erasedDownloads.map(query => query.id), [77])
     filterB.domains = ['shop.test']
     await assert.rejects(b.api.executeBrowserOperationNow('downloads.status', { downloadId: 77 }), /access policy could not be checked/u)
+  })
 
-    // Ownership cannot be loaded: nothing is known to be ours, so nothing is touched.
-    class UnreadableStore extends Map { [Symbol.iterator]() { throw new Error('storage unavailable') } }
-    const c = await loadBackgroundHarness({
-      domainFilter: { mode: 'not-a-mode', domains: [] },
-      sessionStore: new UnreadableStore([['dshOwnedDownloadIds', [77]]]),
-      downloadSearchImpl: id => id === 77 ? [dshItem(77, 'complete')] : [],
+  it('decides ownership from byExtensionId while session storage cannot be read, and reloads it once it can', async () => {
+    const DSH_URL = 'http://127.0.0.1:3080/api/secret'
+    class FlakyStore extends Map {
+      [Symbol.iterator]() {
+        if (!this.readable) throw new Error('storage unavailable')
+        return super[Symbol.iterator]()
+      }
+
+      readable = false
+    }
+    const store = new FlakyStore([['dshOwnedDownloadIds', [80]]])
+    const redirected = (id, byExtensionId) => ({
+      id, state: 'in_progress', url: 'https://shop.test/dl', finalUrl: DSH_URL, filename: 'secret.json', bytesReceived: 5, totalBytes: 5,
+      ...(byExtensionId === undefined ? {} : { byExtensionId }),
     })
-    c.downloadDeterminingListeners[0](dshItem(77, 'in_progress'), () => {})
-    c.downloadChangedListeners[0]({ id: 77, finalUrl: { current: 'http://127.0.0.1:3080/api/secret' } })
-    await new Promise(resolve => setTimeout(resolve, 25))
-    assert.deepEqual(c.cancelledDownloads, [])
-    assert.deepEqual(c.removedFiles, [])
-    assert.equal(c.erasedDownloads.length, 0)
+    const items = new Map([
+      [77, redirected(77, 'ext')],
+      [78, redirected(78, 'other-extension')],
+      [79, redirected(79)],
+      [81, redirected(81, 'ext')],
+      [82, redirected(82, 'other-extension')],
+      [80, { id: 80, state: 'in_progress', url: 'https://shop.test/dl', finalUrl: 'https://shop.test/dl', filename: 'a.pdf', bytesReceived: 1, totalBytes: 5 }],
+    ])
+    const harness = await loadBackgroundHarness({
+      domainFilter: { mode: 'whitelist', domains: ['shop.test'] },
+      sessionStore: store,
+      downloadSearchImpl: id => items.has(id) ? [items.get(id)] : [],
+    })
+    const suggested = []
+    for (const id of [77, 78, 79]) harness.downloadDeterminingListeners[0](items.get(id), () => { suggested.push(id) })
+    for (const id of [81, 82, 79]) harness.downloadChangedListeners[0]({ id, finalUrl: { current: DSH_URL } })
+    await new Promise(resolve => setTimeout(resolve, 40))
+    assert.deepEqual(suggested.sort(), [77, 78, 79], 'suggest is called for every download')
+    assert.deepEqual([...harness.cancelledDownloads].sort(), [77, 81])
+    assert.deepEqual(harness.erasedDownloads.map(query => query.id).sort(), [77, 81])
+    assert.ok(harness.consoleWarnings.some(text => /download ownership/u.test(text)), 'a skipped save is reported')
+    await assert.rejects(harness.api.executeBrowserOperationNow('downloads.status', { downloadId: 77 }), /DSH Web origin/u)
+    await assert.rejects(harness.api.executeBrowserOperationNow('downloads.cancel', { downloadId: 81 }), /DSH Web origin/u)
+    await assert.rejects(harness.api.executeBrowserOperationNow('downloads.status', { downloadId: 78 }), /ownership could not be read.*retry/iu)
+    await assert.rejects(harness.api.executeBrowserOperationNow('downloads.cancel', { downloadId: 80 }), /ownership could not be read.*retry/iu)
+
+    // The store reads again: ownership comes from it on the next call.
+    store.readable = true
+    assert.equal((await harness.api.executeBrowserOperationNow('downloads.status', { downloadId: 80 })).downloadId, 80)
+    await assert.rejects(harness.api.executeBrowserOperationNow('downloads.status', { downloadId: 78 }), /started by this browser session/u)
+    await assert.rejects(harness.api.executeBrowserOperationNow('downloads.status', { downloadId: 77 }), /DSH Web origin/u)
   })
 
   it('withholds cross-origin redirect-hop Cookie/Set-Cookie when ExtraInfo events arrive out of order and scopes missing expectedOrigin to tab origin', async () => {
@@ -1456,6 +1517,7 @@ describe('Site Access filter, blob:, New Tab, documentId pinning & control body 
     let status
     const res = { destroyed: false, writeHead(s) { status = s }, end() { this.onFinish?.() }, once(e, f) { if (e === 'finish') this.onFinish = f }, removeListener() {} }
     await ctx.routes.get('/dsh-browser-extension/connect')(huge, res)
+    // A mock response: delivery of the 413 to a real client is asserted on a real server in test/bridge.test.js.
     assert.equal(status, 413)
     assert.equal(destroyed, true)
     assert.ok(chunksRead < 10)

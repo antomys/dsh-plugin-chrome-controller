@@ -2723,10 +2723,21 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       } catch (error) {
         // The tab exists now. One that tabs.close would refuse (DSH Web, Site Access,
         // non-HTTP) is closed here; any other is named so the model can close it.
-        const latest = await chrome.tabs.get(created.id).catch(() => tab)
-        if (latest !== undefined && !tabAllowedInList(policy, latest)) {
-          await chrome.tabs.remove(created.id).catch(() => {})
-          requireTabDomainAccess(policy, latest)
+        let latest
+        try {
+          latest = await chrome.tabs.get(created.id)
+        } catch {
+          throw error // the tab is gone: there is nothing to close or name
+        }
+        if (!tabAllowedInList(policy, latest)) {
+          let closed = true
+          await chrome.tabs.remove(created.id).catch(() => { closed = false })
+          try {
+            requireTabDomainAccess(policy, latest)
+          } catch (policyError) {
+            if (closed) throw policyError
+            throw new Error(policyError.message + ' Tab ' + String(created.id) + ' could not be closed.')
+          }
         }
         if (signal?.aborted) throw error
         throw new Error('Tab ' + String(created.id) + ' was opened, but ' + (error instanceof Error ? error.message : String(error)))
@@ -4017,9 +4028,9 @@ async function fetchWorkbookFile(tabId, frameId, policy, signal, expectedOrigin 
           redirect: 'manual',
           signal: controller.signal,
         })
-      } catch {
+      } catch (error) {
         signal?.throwIfAborted()
-        if (controller.signal.aborted) lastFailure = 'timed out'
+        lastFailure = controller.signal.aborted ? 'timed out' : 'failed: ' + (error instanceof Error ? error.message : String(error))
         response = undefined
       }
       if (response === undefined) continue
@@ -4294,17 +4305,9 @@ function historyTabAndWait(tabId, action, signal, policy) {
       finish(error)
       return
     }
-    Promise.resolve(operation).catch(async error => {
+    Promise.resolve(operation).catch(error => {
       signal?.throwIfAborted()
-      if (action === 'reload' || guardedHistory) throw error
-      try {
-        const historyResult = await navigateHistoryViaDebugger(tabId, action, policy, signal)
-        navigationObserved = true
-        navigationMethod = 'cdp-history'
-        return historyResult
-      } catch (fallbackError) {
-        throw new Error(fallbackError instanceof Error ? fallbackError.message : String(error))
-      }
+      throw error
     }).then(() => {
       if (settled) return
       return chrome.tabs.get(tabId).then(tab => {
@@ -9285,7 +9288,9 @@ async function closeCaptureDownloadTab(tabId, policy = undefined) {
 function recordCaptureDownloadCandidate(state, candidate) {
   if (typeof candidate?.url === 'string' && candidate.url !== ''
     && state.policy !== undefined && !isAllowedExtensionUrl(state.policy, candidate.url, { allowBlob: true })) {
-    state.refusedByPolicy++
+    // A network response is ordinary page traffic (images, pixels), not the
+    // click's file, so only the other sources count as a refused download.
+    if (candidate.via !== 'response') state.refusedByPolicy++
     return
   }
   // One budget for every captured file, so a page that keeps building blobs
@@ -9533,18 +9538,18 @@ function claimCaptureDownload(state, item) {
   // Content-Disposition download from its header, so an accept list of
   // extensions must be checked against that name, not the URL's last segment.
   if (url === undefined || !matchesAccept({ url, contentType, filename: suggestedFileName }, state.accept)) return
-  // The plugin refuses to fetch a file this large, so this download could never
-  // be saved from its URL: leave it to Chrome instead of pausing it for nothing.
-  if (Number.isSafeInteger(item.fileSize) && item.fileSize > MAX_FETCH_FILE_BYTES) return
   if (state.ownedDownloads.has(item.id)) return
-  // This item would be claimed for the capture, so a refusal is this capture's
-  // to clean up: cancel it (or remove its file) instead of letting Chrome keep it.
+  // This item belongs to the capture, so a refusal is this capture's to clean
+  // up, whatever its size: cancel it (or remove its file) instead of letting Chrome keep it.
   if (state.policy !== undefined && [item.url, item.finalUrl].some(candidate => typeof candidate === 'string'
     && candidate !== '' && !isAllowedExtensionUrl(state.policy, candidate, { allowBlob: true }))) {
     state.refusedByPolicy++
     state.pendingPauses.add(discardChromeDownload(item.id))
     return
   }
+  // The plugin refuses to fetch a file this large, so this download could never
+  // be saved from its URL: leave it to Chrome instead of pausing it for nothing.
+  if (Number.isSafeInteger(item.fileSize) && item.fileSize > MAX_FETCH_FILE_BYTES) return
   const fileSize = Number.isSafeInteger(item.fileSize) && item.fileSize > 0 ? item.fileSize : undefined
   const entry = {
     urls: [item.url, item.finalUrl].map(captureClaimKey).filter(value => value !== undefined),
@@ -10933,11 +10938,21 @@ async function fetchFileAsBase64(url, maxBytes, via, redirect = 'follow') {
   }
 }
 
+/**
+ * Merge the owned and blocked download ids saved in chrome.storage.session.
+ * A failed read is not cached, so the next event or call retries it; only a
+ * browser without session storage at all falls back to in-memory tracking.
+ * @returns {Promise<boolean>} whether ownership is known from storage.
+ */
 function loadDownloadOwnership() {
   if (downloadOwnershipPromise === undefined) {
     downloadOwnershipPromise = (async () => {
+      if (typeof chrome.storage?.session?.get !== 'function') {
+        downloadOwnershipHydrated = true
+        return true
+      }
       try {
-        const stored = await chrome.storage?.session?.get?.([OWNED_DOWNLOADS_KEY, BLOCKED_DOWNLOADS_KEY])
+        const stored = await chrome.storage.session.get([OWNED_DOWNLOADS_KEY, BLOCKED_DOWNLOADS_KEY])
         const savedOwned = stored?.[OWNED_DOWNLOADS_KEY]
         if (Array.isArray(savedOwned)) {
           for (const id of savedOwned) {
@@ -10953,10 +10968,11 @@ function loadDownloadOwnership() {
             }
           }
         }
-      } catch {
-        // Minimal storage mocks may omit session storage; fall back to in-memory tracking.
-      } finally {
         downloadOwnershipHydrated = true
+        return true
+      } catch {
+        downloadOwnershipPromise = undefined
+        return false
       }
     })()
   }
@@ -10965,17 +10981,50 @@ function loadDownloadOwnership() {
 
 function persistDownloadOwnership() {
   downloadOwnershipQueue = downloadOwnershipQueue.then(async () => {
-    await loadDownloadOwnership()
+    // Writing without the stored ids would erase the ownership a previous worker saved.
+    if (!await loadDownloadOwnership()) {
+      console.warn('Could not save download ownership: session storage could not be read')
+      return
+    }
     try {
       await chrome.storage?.session?.set?.({
         [OWNED_DOWNLOADS_KEY]: [...ownedDownloadIds],
         [BLOCKED_DOWNLOADS_KEY]: Object.fromEntries(blockedDownloads),
       })
     } catch {
-      // Best-effort persistence across service worker suspension.
+      console.warn('Could not save download ownership to session storage')
     }
   })
   return downloadOwnershipQueue
+}
+
+/**
+ * Whether this extension started a download. The record in session storage
+ * decides; while it cannot be read, Chrome's own byExtensionId does, so the
+ * redirect check still runs for our downloads and never for anyone else's.
+ * @param {number} downloadId - Chrome download id.
+ * @param {object} [item] - the DownloadItem, when the caller already has it.
+ * @returns {Promise<{ owned: boolean, known: boolean }>} known is false while storage is unreadable.
+ */
+async function downloadOwnership(downloadId, item = undefined) {
+  if (await loadDownloadOwnership()) return { owned: ownedDownloadIds.has(downloadId), known: true }
+  if (ownedDownloadIds.has(downloadId)) return { owned: true, known: false }
+  let record = item
+  if (typeof record?.byExtensionId !== 'string') {
+    try {
+      [record] = await chrome.downloads.search({ id: downloadId })
+    } catch {
+      record = undefined
+    }
+  }
+  return { owned: record?.byExtensionId === chrome.runtime.id, known: false }
+}
+
+/** The refusal for a download not known to be ours, saying when ownership could not be read. */
+function downloadOwnershipError(ownership) {
+  return new Error(ownership.known
+    ? 'Only downloads started by this browser session can be inspected or cancelled.'
+    : 'Download ownership could not be read from extension storage. Retry in a moment.')
 }
 
 async function recordOwnedDownloadId(downloadId) {
@@ -11050,8 +11099,7 @@ async function enforceOwnedDownloadPolicy(item, policy = undefined) {
 
 async function handleOwnedDownloadChanged(delta) {
   if (!isRecord(delta) || !Number.isSafeInteger(delta.id)) return
-  await loadDownloadOwnership()
-  if (!ownedDownloadIds.has(delta.id)) return
+  if (!(await downloadOwnership(delta.id)).owned) return
   const changedUrl = delta.finalUrl?.current ?? delta.url?.current
   const completed = delta.state?.current === 'complete'
   if (changedUrl === undefined && !completed) return
@@ -11093,9 +11141,8 @@ async function cancelOwnedDownload(downloadId) {
   await loadDownloadOwnership()
   const blocked = blockedDownloads.get(downloadId)
   if (blocked !== undefined) throw formatBlockedDownloadError(blocked)
-  if (!ownedDownloadIds.has(downloadId)) {
-    throw new Error('Only downloads started by this browser session can be inspected or cancelled.')
-  }
+  const ownership = await downloadOwnership(downloadId)
+  if (!ownership.owned) throw downloadOwnershipError(ownership)
   await chrome.downloads.cancel(downloadId)
   return { downloadId, cancelled: true }
 }
@@ -11105,9 +11152,8 @@ async function getDownloadStatus(downloadId, policy) {
   await loadDownloadOwnership()
   const priorBlocked = blockedDownloads.get(downloadId)
   if (priorBlocked !== undefined) throw formatBlockedDownloadError(priorBlocked)
-  if (!ownedDownloadIds.has(downloadId)) {
-    throw new Error('Only downloads started by this browser session can be inspected or cancelled.')
-  }
+  const ownership = await downloadOwnership(downloadId)
+  if (!ownership.owned) throw downloadOwnershipError(ownership)
   const matches = await chrome.downloads.search({ id: downloadId })
   const item = matches[0]
   if (!item) throw new Error('No Chrome download matches that id')
@@ -11335,8 +11381,7 @@ chrome.downloads?.onDeterminingFilename?.addListener((item, suggest) => {
   if (!isRecord(item) || !Number.isSafeInteger(item.id)) return
   if (downloadOwnershipHydrated && !ownedDownloadIds.has(item.id)) return
   void (async () => {
-    await loadDownloadOwnership()
-    if (ownedDownloadIds.has(item.id)) await enforceOwnedDownloadPolicy(item)
+    if ((await downloadOwnership(item.id, item)).owned) await enforceOwnedDownloadPolicy(item)
   })().catch(() => {}).finally(() => {
     try { suggest?.() } catch {}
   })
