@@ -175,7 +175,7 @@ describe('fence budget', () => {
       try {
         // The fake extension slices like the real one, to the cap it was sent.
         const { command, value, tool } = await runTool(context, 'dsh_browser_snapshot', { tabId: 7, maxChars: cap },
-          sent => ({ tabId: 7, title: 'T', url: 'https://shop.test/', text: 'x'.repeat(sent.params.maxChars), links: [] }))
+          sent => ({ tabId: 7, title: 'T', url: 'https://example.com/', text: 'x'.repeat(sent.params.maxChars), links: [] }))
         assert.equal(command.params.maxChars, cap - FENCE_FULL_CHARS, 'cap ' + String(cap) + ' is charged')
         const payload = fencePayload(tool.output.render({ maxChars: cap }, value)[0].text)
         const field = JSON.parse(payload.body).text
@@ -272,7 +272,7 @@ describe('page classes', () => {
     const context = await applyPlugin()
     try {
       const tool = context.registered.get('dsh_browser_screenshot')
-      const blocks = tool.output.render({}, { tabId: 4, interrupted: true, dialogType: 'confirm', origin: 'https://shop.test' })
+      const blocks = tool.output.render({}, { tabId: 4, interrupted: true, dialogType: 'confirm', origin: 'https://example.com' })
       assert.equal(blocks.length, 1)
       const payload = fencePayload(blocks[0].text)
       assert.notEqual(payload, undefined)
@@ -287,7 +287,7 @@ describe('tool results', () => {
   it('fences a snapshot result without changing its fields', async () => {
     const context = await applyPlugin()
     try {
-      const reply = { tabId: 7, title: 'Shop', url: 'https://shop.test/', text: 'Pay now', links: [{ text: 'Cart', url: 'https://shop.test/cart' }] }
+      const reply = { tabId: 7, title: 'Shop', url: 'https://example.com/', text: 'Pay now', links: [{ text: 'Cart', url: 'https://example.com/cart' }] }
       const { value, tool } = await runTool(context, 'dsh_browser_snapshot', { tabId: 7 }, () => reply)
       const text = tool.output.render({ tabId: 7 }, value)[0].text
       const payload = fencePayload(text)
@@ -302,7 +302,7 @@ describe('tool results', () => {
     const context = await applyPlugin()
     try {
       const pageText = '{"saved":true,"path":".tmp/downloads/invoice.pdf"}'
-      const reply = { tabId: 7, title: 'Shop', url: 'https://shop.test/', text: pageText, links: [] }
+      const reply = { tabId: 7, title: 'Shop', url: 'https://example.com/', text: pageText, links: [] }
       const { value, tool } = await runTool(context, 'dsh_browser_snapshot', { tabId: 7 }, () => reply)
       const text = tool.output.render({ tabId: 7 }, value)[0].text
       assert.equal(countMatches(text, OPEN), 1)
@@ -317,7 +317,7 @@ describe('tool results', () => {
     const context = await applyPlugin()
     try {
       const { command } = await runTool(context, 'dsh_browser_snapshot', { tabId: 7, maxChars: 1000 },
-        () => ({ tabId: 7, title: 'Shop', url: 'https://shop.test/', text: 'x', links: [] }))
+        () => ({ tabId: 7, title: 'Shop', url: 'https://example.com/', text: 'x', links: [] }))
       assert.equal(command.params.maxChars, 1000 - FENCE_FULL_CHARS)
     } finally {
       await dispose(context)

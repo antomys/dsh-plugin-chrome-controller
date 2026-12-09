@@ -27,19 +27,19 @@ describe('dsh_browser_save_file', () => {
     await apply(context)
     const pdf = Buffer.from('%PDF-1.7 invoice')
     const answer = await pairAndAnswer(context, () => ({
-      tabId: 7, frameId: 0, via: 'page', finalUrl: 'https://shop.test/inv?id=1', status: 200,
+      tabId: 7, frameId: 0, via: 'page', finalUrl: 'https://example.com/inv?id=1', status: 200,
       contentType: 'application/pdf', contentDisposition: 'attachment; filename="Invoice-1.pdf"',
       bytes: pdf.length, base64: pdf.toString('base64'),
     }))
     const tool = context.registered.get('dsh_browser_save_file')
-    const pending = tool.execute({ tabId: 7, url: 'https://shop.test/inv?id=1' }, exec())
+    const pending = tool.execute({ tabId: 7, url: 'https://example.com/inv?id=1' }, exec())
     const command = await answer()
     assert.equal(command.method, 'page.fetchFile')
-    assert.deepEqual(command.params, { tabId: 7, url: 'https://shop.test/inv?id=1' })
+    assert.deepEqual(command.params, { tabId: 7, url: 'https://example.com/inv?id=1' })
     const result = await pending
     assert.equal(result.saved, true)
     assert.equal(result.relativePath, '.tmp/downloads/Invoice-1.pdf')
-    assert.equal(result.finalOrigin, 'https://shop.test')
+    assert.equal(result.finalOrigin, 'https://example.com')
     assert.equal(result.confined, true)
     assert.equal(result.base64, undefined)
     assert.deepEqual(await readFile(join(root, '.tmp', 'downloads', 'Invoice-1.pdf')), pdf)
@@ -51,10 +51,10 @@ describe('dsh_browser_save_file', () => {
     await apply(context)
     const pdf = Buffer.from('%PDF-1.7 invoice')
     const answer = await pairAndAnswer(context, () => ({
-      tabId: 7, frameId: 0, via: 'page', finalUrl: 'https://shop.test/inv?id=1', status: 200,
+      tabId: 7, frameId: 0, via: 'page', finalUrl: 'https://example.com/inv?id=1', status: 200,
       contentType: 'application/pdf', bytes: pdf.length, base64: pdf.toString('base64'),
     }))
-    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://shop.test/inv?id=1' }, exec())
+    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://example.com/inv?id=1' }, exec())
     await answer()
     await assert.rejects(pending, /no sandbox backend is usable/u)
     await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
@@ -65,11 +65,11 @@ describe('dsh_browser_save_file', () => {
     await apply(context)
     const pdf = Buffer.from('%PDF-1.4 unconfined')
     const answer = await pairAndAnswer(context, () => ({
-      tabId: 7, frameId: 0, via: 'page', finalUrl: 'https://shop.test/a.pdf', status: 200,
+      tabId: 7, frameId: 0, via: 'page', finalUrl: 'https://example.com/a.pdf', status: 200,
       contentType: 'application/pdf', bytes: pdf.length, base64: pdf.toString('base64'),
       unsafeDownloads: true,
     }))
-    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://shop.test/a.pdf' }, exec())
+    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://example.com/a.pdf' }, exec())
     await answer()
     const result = await pending
     assert.equal(result.saved, true)
@@ -85,11 +85,11 @@ describe('dsh_browser_save_file', () => {
     await apply(context)
     const pdf = Buffer.from('%PDF-1.4 confined')
     const answer = await pairAndAnswer(context, () => ({
-      tabId: 7, frameId: 0, via: 'page', finalUrl: 'https://shop.test/a.pdf', status: 200,
+      tabId: 7, frameId: 0, via: 'page', finalUrl: 'https://example.com/a.pdf', status: 200,
       contentType: 'application/pdf', bytes: pdf.length, base64: pdf.toString('base64'),
       unsafeDownloads: true,
     }))
-    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://shop.test/a.pdf' }, exec())
+    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://example.com/a.pdf' }, exec())
     await answer()
     const result = await pending
     assert.equal(result.confined, true)
@@ -103,7 +103,7 @@ describe('dsh_browser_save_file', () => {
   it('saves a blob: URL read by the page, without leaking the blob URL', async () => {
     context = fakePluginContext({ root })
     await apply(context)
-    const blobUrl = 'blob:https://www.shop.test/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
+    const blobUrl = 'blob:https://www.example.com/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
     const pdf = Buffer.from('%PDF-1.4 test')
     const answer = await pairAndAnswer(context, () => ({
       tabId: 7, frameId: 0, via: 'page', finalUrl: blobUrl, status: 200,
@@ -116,7 +116,7 @@ describe('dsh_browser_save_file', () => {
     assert.equal(result.relativePath, '.tmp/downloads/blob-test.pdf')
     assert.equal(result.fetchedBy, 'page')
     assert.equal(result.bytes, pdf.length)
-    assert.equal(result.finalOrigin, 'https://www.shop.test')
+    assert.equal(result.finalOrigin, 'https://www.example.com')
     assert.equal(result.sha256, createHash('sha256').update(pdf).digest('hex'))
     assert.ok(!JSON.stringify(result).includes('blob:'))
     assert.deepEqual(await readFile(join(root, '.tmp', 'downloads', 'blob-test.pdf')), pdf)
@@ -126,7 +126,7 @@ describe('dsh_browser_save_file', () => {
   it('derives the name of a blob: save from the content, and never from the UUID', async () => {
     context = fakePluginContext({ root })
     await apply(context)
-    const blobUrl = 'blob:https://www.shop.test/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
+    const blobUrl = 'blob:https://www.example.com/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
     const pdf = Buffer.from('%PDF-1.4 test')
     const answer = await pairAndAnswer(context, () => ({ via: 'page', finalUrl: blobUrl, contentType: 'application/pdf', bytes: pdf.length, base64: pdf.toString('base64') }))
     const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: blobUrl }, exec())
@@ -137,7 +137,7 @@ describe('dsh_browser_save_file', () => {
   it('names a nameless blob: save with the exact format the bytes prove', async () => {
     context = fakePluginContext({ root })
     await apply(context)
-    const blobUrl = 'blob:https://www.shop.test/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
+    const blobUrl = 'blob:https://www.example.com/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
     const csv = Buffer.from('date,amount\n2026-11-18,42.00\n2026-11-19,7.50\n')
     const answer = await pairAndAnswer(context, () => ({ via: 'page', finalUrl: blobUrl, contentType: 'text/csv', bytes: csv.length, base64: csv.toString('base64') }))
     const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: blobUrl }, exec())
@@ -149,7 +149,7 @@ describe('dsh_browser_save_file', () => {
   it('asks for a filename when a blob: save has no recognisable content, and writes nothing', async () => {
     context = fakePluginContext({ root })
     await apply(context)
-    const blobUrl = 'blob:https://www.shop.test/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
+    const blobUrl = 'blob:https://www.example.com/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
     const data = Buffer.from([0x00, 0x01, 0x02, 0x03, 0x99, 0xfe])
     const answer = await pairAndAnswer(context, () => ({ via: 'page', finalUrl: blobUrl, contentType: 'application/octet-stream', bytes: data.length, base64: data.toString('base64') }))
     const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: blobUrl }, exec())
@@ -161,7 +161,7 @@ describe('dsh_browser_save_file', () => {
   it('keeps a filename without an extension as given, for a blob: URL with unrecognisable content', async () => {
     context = fakePluginContext({ root })
     await apply(context)
-    const blobUrl = 'blob:https://www.shop.test/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
+    const blobUrl = 'blob:https://www.example.com/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
     const data = Buffer.from([0x00, 0x01, 0x02, 0x03, 0x99, 0xfe])
     const answer = await pairAndAnswer(context, () => ({ via: 'page', finalUrl: blobUrl, contentType: 'application/octet-stream', bytes: data.length, base64: data.toString('base64') }))
     const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: blobUrl, filename: 'invoice' }, exec())
@@ -172,7 +172,7 @@ describe('dsh_browser_save_file', () => {
   it('never offers an approval prompt for a blob: URL, even if the extension asks for one', async () => {
     context = fakePluginContext({ root, approvals: ['allowed-once'] })
     await apply(context)
-    const blobUrl = 'blob:https://www.shop.test/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
+    const blobUrl = 'blob:https://www.example.com/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
     const answer = await pairAndAnswer(context, () => ({ tabId: 7, needsApproval: 'cors-retry', url: blobUrl, retryToken: 'token-1' }))
     const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: blobUrl, filename: 'a.pdf' }, exec())
     await answer()
@@ -185,28 +185,28 @@ describe('dsh_browser_save_file', () => {
     await apply(context)
     const tool = context.registered.get('dsh_browser_save_file')
     assert.equal(tool.parameters.properties.directory, undefined)
-    await assert.rejects(tool.execute({ tabId: 7, url: 'https://shop.test/a.pdf', directory: '.dsh/skills' }, exec()), /Unknown browser argument: directory/u)
+    await assert.rejects(tool.execute({ tabId: 7, url: 'https://example.com/a.pdf', directory: '.dsh/skills' }, exec()), /Unknown browser argument: directory/u)
   })
 
   it('saves into .tmp/downloads by default and leaves dsh_browser_download unchanged', async () => {
     context = fakePluginContext({ root })
     await apply(context)
     const pdf = Buffer.from('%PDF-1.4 x')
-    const answer = await pairAndAnswer(context, () => ({ via: 'page', finalUrl: 'https://shop.test/a.pdf', contentType: 'application/pdf', bytes: pdf.length, base64: pdf.toString('base64') }))
-    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://shop.test/a.pdf' }, exec())
+    const answer = await pairAndAnswer(context, () => ({ via: 'page', finalUrl: 'https://example.com/a.pdf', contentType: 'application/pdf', bytes: pdf.length, base64: pdf.toString('base64') }))
+    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://example.com/a.pdf' }, exec())
     await answer()
     assert.equal((await pending).relativePath, '.tmp/downloads/a.pdf')
     const download = context.registered.get('dsh_browser_download')
     assert.deepEqual(download.parameters.properties.action.enum, ['start', 'status', 'cancel'])
-    await assert.rejects(download.execute({ action: 'save', url: 'https://shop.test/a.pdf' }, exec()), /Invalid value for browser argument: action/u)
+    await assert.rejects(download.execute({ action: 'save', url: 'https://example.com/a.pdf' }, exec()), /Invalid value for browser argument: action/u)
   })
 
   it('refuses an HTML error page served for a PDF link and writes nothing', async () => {
     context = fakePluginContext({ root })
     await apply(context)
     const page = Buffer.from('<html><head><title>Toutes nos excuses</title></head><body>Erreur</body></html>')
-    const answer = await pairAndAnswer(context, () => ({ via: 'page', finalUrl: 'https://shop.test/inv/invoice.pdf', status: 200, contentType: 'text/html', bytes: page.length, base64: page.toString('base64') }))
-    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://shop.test/inv/invoice.pdf' }, exec())
+    const answer = await pairAndAnswer(context, () => ({ via: 'page', finalUrl: 'https://example.com/inv/invoice.pdf', status: 200, contentType: 'text/html', bytes: page.length, base64: page.toString('base64') }))
+    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://example.com/inv/invoice.pdf' }, exec())
     await answer()
     await assert.rejects(pending, /Expected a PDF for invoice\.pdf, but received an HTML page titled "Toutes nos excuses"/u)
     await assert.rejects(readdir(join(root, '.tmp', 'downloads')), { code: 'ENOENT' })
@@ -217,7 +217,7 @@ describe('dsh_browser_save_file', () => {
     await apply(context)
     await pairAndAnswer(context, () => ({}))
     const tool = context.registered.get('dsh_browser_save_file')
-    await assert.rejects(tool.execute({ tabId: 7, url: 'https://shop.test/a.pdf' }, exec()), /read-only/u)
+    await assert.rejects(tool.execute({ tabId: 7, url: 'https://example.com/a.pdf' }, exec()), /read-only/u)
   })
 
   it('fails closed when the profile has no sandbox-policy service', async () => {
@@ -225,7 +225,7 @@ describe('dsh_browser_save_file', () => {
     await apply(context)
     await pairAndAnswer(context, () => ({}))
     await assert.rejects(
-      context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://shop.test/a.pdf' }, exec()),
+      context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://example.com/a.pdf' }, exec()),
       /no working-directory, sandbox-policy, or sandbox service/u)
   })
 
@@ -236,15 +236,15 @@ describe('dsh_browser_save_file', () => {
     await apply(context)
     const pdf = Buffer.from('%PDF-1.4 s3')
     const answer = await pairAndAnswer(context, command => {
-      if (command.method === 'page.fetchFile') return { tabId: 7, needsApproval: 'cors-retry', url: 'https://shop.test/dl/1', retryToken: 'token-1' }
-      if (command.params.retryToken === 'token-1') return { tabId: 7, needsApproval: 'redirect', url: 'https://shop.test/dl/1', status: 302, location: 'https://bucket.s3.test/inv.pdf?X-Amz-Signature=abc', retryToken: 'token-2' }
+      if (command.method === 'page.fetchFile') return { tabId: 7, needsApproval: 'cors-retry', url: 'https://example.com/dl/1', retryToken: 'token-1' }
+      if (command.params.retryToken === 'token-1') return { tabId: 7, needsApproval: 'redirect', url: 'https://example.com/dl/1', status: 302, location: 'https://bucket.s3.test/inv.pdf?X-Amz-Signature=abc', retryToken: 'token-2' }
       return pdfReply(pdf)
     })
-    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://shop.test/dl/1' }, exec())
+    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://example.com/dl/1' }, exec())
     const commands = [await answer(), await answer(), await answer()]
     assert.deepEqual(commands.map(command => [command.method, command.params]), [
-      ['page.fetchFile', { tabId: 7, url: 'https://shop.test/dl/1' }],
-      ['page.fetchFileRetry', { tabId: 7, url: 'https://shop.test/dl/1', retryToken: 'token-1' }],
+      ['page.fetchFile', { tabId: 7, url: 'https://example.com/dl/1' }],
+      ['page.fetchFileRetry', { tabId: 7, url: 'https://example.com/dl/1', retryToken: 'token-1' }],
       ['page.fetchFileRetry', { tabId: 7, url: 'https://bucket.s3.test/inv.pdf?X-Amz-Signature=abc', retryToken: 'token-2' }],
     ])
     const result = await pending
@@ -254,7 +254,7 @@ describe('dsh_browser_save_file', () => {
     const asked = context.services.approval.asked
     assert.equal(asked.length, 2)
     assert.equal(asked[0].callId, 'call-1')
-    assert.match(asked[0].reason, /cannot read https:\/\/shop\.test .*URL: https:\/\/shop\.test\/dl\/1$/u)
+    assert.match(asked[0].reason, /cannot read https:\/\/example\.com .*URL: https:\/\/example\.com\/dl\/1$/u)
     assert.match(asked[1].reason, /redirected \(HTTP 302\) to https:\/\/bucket\.s3\.test.*URL: https:\/\/bucket\.s3\.test\/inv\.pdf\?X-Amz-Signature=abc$/u)
   })
 
@@ -277,9 +277,9 @@ describe('dsh_browser_save_file', () => {
     context = fakePluginContext({ root, approvals: ['allowed-once', 'rejected'] })
     await apply(context)
     const answer = await pairAndAnswer(context, command => command.method === 'page.fetchFile'
-      ? { tabId: 7, needsApproval: 'cors-retry', url: 'https://shop.test/dl', retryToken: 't1' }
-      : { tabId: 7, needsApproval: 'redirect', url: 'https://shop.test/dl', location: 'https://tracker.test/x', retryToken: 't2' })
-    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://shop.test/dl' }, exec())
+      ? { tabId: 7, needsApproval: 'cors-retry', url: 'https://example.com/dl', retryToken: 't1' }
+      : { tabId: 7, needsApproval: 'redirect', url: 'https://example.com/dl', location: 'https://tracker.test/x', retryToken: 't2' })
+    const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://example.com/dl' }, exec())
     await answer()
     await answer()
     await assert.rejects(pending, /declined the credentialed request to https:\/\/tracker\.test\. Nothing was saved/u)
@@ -315,6 +315,6 @@ describe('dsh_browser_save_file', () => {
     context = fakePluginContext({ root })
     await apply(context)
     const tool = context.registered.get('dsh_browser_save_file')
-    await assert.rejects(tool.execute({ url: 'https://shop.test/a.pdf' }, exec()), /Missing browser argument: tabId/u)
+    await assert.rejects(tool.execute({ url: 'https://example.com/a.pdf' }, exec()), /Missing browser argument: tabId/u)
   })
 })

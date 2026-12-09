@@ -46,20 +46,20 @@ describe('redactNetworkUrl', () => {
   })
 
   it('redacts every key in the shared sensitive list, including expires', () => {
-    const url = 'https://shop.test/x?expires=1&csrf=2&cookie=3&id=4'
+    const url = 'https://example.com/x?expires=1&csrf=2&cookie=3&id=4'
     assert.equal(
       redactNetworkUrl(url),
-      'https://shop.test/x?expires=%5BREDACTED%5D&csrf=%5BREDACTED%5D&cookie=%5BREDACTED%5D&id=4',
+      'https://example.com/x?expires=%5BREDACTED%5D&csrf=%5BREDACTED%5D&cookie=%5BREDACTED%5D&id=4',
     )
   })
 
   it('still redacts sensitive query values by default, and only slices when opted in', () => {
-    const url = 'https://shop.test/invoice?token=abc123&id=1'
+    const url = 'https://example.com/invoice?token=abc123&id=1'
     const redacted = redactNetworkUrl(url)
     assert.match(redacted, /token=%5BREDACTED%5D/u)
     assert.ok(!redacted.includes('abc123'))
     assert.equal(redactNetworkUrl(url, true), url)
-    const longUrl = 'https://shop.test/' + 'a'.repeat(3_000)
+    const longUrl = 'https://example.com/' + 'a'.repeat(3_000)
     assert.equal(redactNetworkUrl(longUrl, true).length, 2_048)
   })
 })
@@ -76,7 +76,7 @@ describe('data: URLs through network headers and paths', () => {
 
   it('elides a data: URL passed to redactNetworkPath', () => {
     assert.equal(redactNetworkPath(DATA_PAYLOAD), DATA_PLACEHOLDER)
-    assert.equal(redactNetworkPath('/invoice?token=abc', 'https://shop.test'), '/invoice?token=%5BREDACTED%5D')
+    assert.equal(redactNetworkPath('/invoice?token=abc', 'https://example.com'), '/invoice?token=%5BREDACTED%5D')
   })
 })
 
@@ -84,7 +84,7 @@ describe('data: URLs through network headers and paths', () => {
 function fixtureRequests() {
   return [
     {
-      url: 'https://shop.test/assets/app.js',
+      url: 'https://example.com/assets/app.js',
       method: 'GET',
       resourceType: 'Script',
       initiatorType: 'parser',
@@ -92,7 +92,7 @@ function fixtureRequests() {
       requestHeaders: { accept: '*/*' },
       encodedDataLength: 1_200,
       response: {
-        url: 'https://shop.test/assets/app.js',
+        url: 'https://example.com/assets/app.js',
         status: 200,
         statusText: 'OK',
         mimeType: 'text/javascript',
@@ -102,7 +102,7 @@ function fixtureRequests() {
       },
     },
     {
-      url: 'https://shop.test/api/invoice?id=1',
+      url: 'https://example.com/api/invoice?id=1',
       method: 'POST',
       resourceType: 'Fetch',
       initiatorType: 'fetch',
@@ -189,7 +189,7 @@ describe('filterNetworkRequests', () => {
       }
     }
     const invoice = result.requests[1]
-    assert.equal(invoice.url, 'https://shop.test/api/invoice?id=1')
+    assert.equal(invoice.url, 'https://example.com/api/invoice?id=1')
     assert.equal(invoice.method, 'POST')
     assert.equal(invoice.resourceType, 'Fetch')
     assert.equal(invoice.response.url, 'https://cdn.test/downloads/invoice.pdf?sig=abc')

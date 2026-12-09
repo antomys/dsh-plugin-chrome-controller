@@ -9,7 +9,7 @@ import {
 function candidate(overrides = {}) {
   return {
     via: 'response',
-    url: 'https://shop.test/invoices/42.pdf',
+    url: 'https://example.com/invoices/42.pdf',
     contentType: 'application/pdf',
     bytes: 2_048,
     observedAt: 100,
@@ -44,10 +44,10 @@ describe('matchesAccept', () => {
   })
 
   it('matches an extension at the end of the URL file name, case-insensitively', () => {
-    assert.equal(matchesAccept(candidate({ contentType: '', url: 'https://shop.test/a/Invoice.ZIP?token=x' }), ['.zip']), true)
-    assert.equal(matchesAccept(candidate({ contentType: '', url: 'https://shop.test/a/invoice.pdf' }), ['.zip']), false)
+    assert.equal(matchesAccept(candidate({ contentType: '', url: 'https://example.com/a/Invoice.ZIP?token=x' }), ['.zip']), true)
+    assert.equal(matchesAccept(candidate({ contentType: '', url: 'https://example.com/a/invoice.pdf' }), ['.zip']), false)
     // A blob: URL's last path segment is a random UUID, not a file name.
-    assert.equal(matchesAccept(candidate({ contentType: 'application/octet-stream', url: 'blob:https://shop.test/3f1c2b7e' }), ['.pdf']), false)
+    assert.equal(matchesAccept(candidate({ contentType: 'application/octet-stream', url: 'blob:https://example.com/3f1c2b7e' }), ['.pdf']), false)
   })
 
   it('matches an extension against the name a download or anchor suggested', () => {
@@ -55,19 +55,19 @@ describe('matchesAccept', () => {
     // only name is the anchor's download attribute.
     assert.equal(matchesAccept(candidate({
       contentType: 'application/octet-stream',
-      url: 'blob:https://shop.test/3f1c2b7e',
+      url: 'blob:https://example.com/3f1c2b7e',
       suggestedFileName: 'invoice.zip',
     }), ['.zip']), true)
     assert.equal(matchesAccept(candidate({
       contentType: 'application/octet-stream',
-      url: 'blob:https://shop.test/3f1c2b7e',
+      url: 'blob:https://example.com/3f1c2b7e',
       suggestedFileName: 'invoice.zip',
     }), ['.pdf']), false)
     // An explicit `filename` (what claimCaptureDownload passes Chrome's name as)
     // wins over the URL as well.
     assert.equal(matchesAccept(candidate({
       contentType: 'application/octet-stream',
-      url: 'https://shop.test/download?id=7',
+      url: 'https://example.com/download?id=7',
       filename: 'report.zip',
     }), ['.zip']), true)
   })
@@ -88,7 +88,7 @@ describe('requireAcceptList', () => {
     assert.deepEqual(requireAcceptList([' application/pdf ', 'application/', '.zip', 'zip']), ['application/pdf', 'application/', '.zip', 'zip'])
     // Each accepted form also matches what it should.
     assert.equal(matchesAccept({ contentType: 'application/zip' }, ['application/']), true)
-    assert.equal(matchesAccept({ url: 'https://shop.test/a.zip' }, ['zip']), true)
+    assert.equal(matchesAccept({ url: 'https://example.com/a.zip' }, ['zip']), true)
   })
 
   it('rejects anything else, and bounds the list', () => {
@@ -103,18 +103,18 @@ describe('requireAcceptList', () => {
 
 describe('selectDownloadCandidate', () => {
   it('picks the first acceptable file by observation time, skipping HTML and JSON', () => {
-    const html = candidate({ via: 'window-open', contentType: 'text/html', url: 'https://shop.test/login', observedAt: 10 })
-    const json = candidate({ via: 'response', contentType: 'application/json', url: 'https://shop.test/api', observedAt: 20 })
+    const html = candidate({ via: 'window-open', contentType: 'text/html', url: 'https://example.com/login', observedAt: 10 })
+    const json = candidate({ via: 'response', contentType: 'application/json', url: 'https://example.com/api', observedAt: 20 })
     const pdf = candidate({ observedAt: 300 })
-    const zip = candidate({ via: 'download', contentType: 'application/zip', url: 'https://shop.test/all.zip', observedAt: 400 })
+    const zip = candidate({ via: 'download', contentType: 'application/zip', url: 'https://example.com/all.zip', observedAt: 400 })
     const { selected, also } = selectDownloadCandidate([html, json, pdf, zip])
     assert.equal(selected, pdf)
     assert.deepEqual(also, [{ via: 'download', contentType: 'application/zip', bytes: 2_048 }])
   })
 
   it('keeps the recorded order for candidates observed at the same time', () => {
-    const anchor = candidate({ via: 'anchor', url: 'https://shop.test/invoice.pdf', observedAt: 50 })
-    const download = candidate({ via: 'download', url: 'https://shop.test/invoice.pdf', observedAt: 50 })
+    const anchor = candidate({ via: 'anchor', url: 'https://example.com/invoice.pdf', observedAt: 50 })
+    const download = candidate({ via: 'download', url: 'https://example.com/invoice.pdf', observedAt: 50 })
     const { selected, also } = selectDownloadCandidate([anchor, download])
     assert.equal(selected, anchor)
     // The download repeats the anchor's URL, so it is the same file.
@@ -123,8 +123,8 @@ describe('selectDownloadCandidate', () => {
 
   it('honours the accept list and reports the rest as also without bytes when unknown', () => {
     const pdf = candidate({ observedAt: 10 })
-    const zip = candidate({ via: 'download', contentType: 'application/zip', url: 'https://shop.test/all.zip', observedAt: 20 })
-    const image = candidate({ via: 'response', contentType: 'image/png', url: 'https://shop.test/logo.png', observedAt: 30 })
+    const zip = candidate({ via: 'download', contentType: 'application/zip', url: 'https://example.com/all.zip', observedAt: 20 })
+    const image = candidate({ via: 'response', contentType: 'image/png', url: 'https://example.com/logo.png', observedAt: 30 })
     const onlyZip = selectDownloadCandidate([pdf, zip, image], { accept: ['.zip'] })
     assert.equal(onlyZip.selected, zip)
     assert.deepEqual(onlyZip.also, [])
@@ -141,10 +141,10 @@ describe('selectDownloadCandidate', () => {
   it('reports each file once and caps the list at maxAlso', () => {
     const first = candidate({ observedAt: 10 })
     const duplicates = Array.from({ length: 5 }, (_, index) => candidate({
-      via: 'download', url: 'https://shop.test/invoices/42.pdf', observedAt: 20 + index,
+      via: 'download', url: 'https://example.com/invoices/42.pdf', observedAt: 20 + index,
     }))
     const extras = Array.from({ length: 3 }, (_, index) => candidate({
-      via: 'response', contentType: 'image/png', url: 'https://shop.test/' + String(index) + '.png', observedAt: 30 + index,
+      via: 'response', contentType: 'image/png', url: 'https://example.com/' + String(index) + '.png', observedAt: 30 + index,
     }))
     const choice = selectDownloadCandidate([first, ...duplicates, ...extras], { maxAlso: 2 })
     assert.equal(choice.selected, first)
@@ -205,7 +205,7 @@ describe('captureDispositionFileName', () => {
 
 function loadCaptureSpy() {
   let nextBlob = 0
-  const url = { createObjectURL: () => 'blob:https://shop.test/' + String(++nextBlob) }
+  const url = { createObjectURL: () => 'blob:https://example.com/' + String(++nextBlob) }
   class Blob {
     constructor(type = '', size = 0) {
       this.type = type
@@ -230,7 +230,7 @@ function loadCaptureSpy() {
   const pageFetch = async () => ({
     ok: true,
     type: 'basic',
-    url: 'https://shop.test/invoice.pdf',
+    url: 'https://example.com/invoice.pdf',
     headers: { get: name => (name === 'content-type' ? 'application/pdf' : null) },
     clone: () => ({ arrayBuffer: async () => new Uint8Array([0x25, 0x50, 0x44, 0x46]).buffer }),
   })
@@ -268,9 +268,9 @@ describe('capture download spy', () => {
     const spy = loadCaptureSpy()
     spy.installCaptureDownloadSpy()
     const blobUrl = spy.url.createObjectURL(new spy.Blob('application/pdf', 1_024))
-    assert.equal(blobUrl, 'blob:https://shop.test/1')
+    assert.equal(blobUrl, 'blob:https://example.com/1')
     assert.deepEqual(spy.readCaptureDownloadSpy().blobs.map(({ url, type, size }) => ({ url, type, size })), [
-      { url: 'blob:https://shop.test/1', type: 'application/pdf', size: 1_024 },
+      { url: 'blob:https://example.com/1', type: 'application/pdf', size: 1_024 },
     ])
     spy.uninstallCaptureDownloadSpy()
     assert.equal(spy.readCaptureDownloadSpy().active, false)
@@ -279,17 +279,17 @@ describe('capture download spy', () => {
   it('records download links the page clicks with .click(), and still runs the page click', () => {
     const spy = loadCaptureSpy()
     spy.installCaptureDownloadSpy()
-    const anchor = downloadAnchor(spy.HTMLAnchorElement, 'https://shop.test/invoice.pdf')
+    const anchor = downloadAnchor(spy.HTMLAnchorElement, 'https://example.com/invoice.pdf')
     anchor.click()
     assert.equal(anchor.clicked, true)
     const plain = new spy.HTMLAnchorElement()
-    plain.href = 'https://shop.test/other'
+    plain.href = 'https://example.com/other'
     plain.hasAttribute = () => false
     plain.getAttribute = () => null
     plain.click()
     const state = spy.readCaptureDownloadSpy()
     assert.equal(state.anchors.length, 1)
-    assert.equal(state.anchors[0].href, 'https://shop.test/invoice.pdf')
+    assert.equal(state.anchors[0].href, 'https://example.com/invoice.pdf')
     spy.uninstallCaptureDownloadSpy()
   })
 
@@ -297,14 +297,14 @@ describe('capture download spy', () => {
     const spy = loadCaptureSpy()
     const originalFetch = spy.page.fetch
     spy.installCaptureDownloadSpy()
-    const response = await spy.page.fetch('https://shop.test/invoice.pdf')
+    const response = await spy.page.fetch('https://example.com/invoice.pdf')
     assert.equal(response.ok, true)
     // The body is read asynchronously from the response clone.
     await new Promise(resolve => setTimeout(resolve, 0))
     assert.deepEqual(spy.readCaptureDownloadSpy().responses.map(({ url, type, size }) => ({ url, type, size })), [
-      { url: 'https://shop.test/invoice.pdf', type: 'application/pdf', size: 4 },
+      { url: 'https://example.com/invoice.pdf', type: 'application/pdf', size: 4 },
     ])
-    assert.deepEqual(spy.readCaptureDownloadResponseBytes('https://shop.test/invoice.pdf'), {
+    assert.deepEqual(spy.readCaptureDownloadResponseBytes('https://example.com/invoice.pdf'), {
       base64: 'JVBERg==',
       bytes: 4,
       contentType: 'application/pdf',
@@ -312,7 +312,7 @@ describe('capture download spy', () => {
     assert.notEqual(spy.page.fetch, originalFetch)
     spy.uninstallCaptureDownloadSpy()
     assert.equal(spy.page.fetch, originalFetch)
-    assert.deepEqual(spy.readCaptureDownloadResponseBytes('https://shop.test/invoice.pdf'), { error: 'unavailable' })
+    assert.deepEqual(spy.readCaptureDownloadResponseBytes('https://example.com/invoice.pdf'), { error: 'unavailable' })
   })
 
   it('caps the total response bytes the page keeps, like the debugger source', async () => {
@@ -322,12 +322,12 @@ describe('capture download spy', () => {
     spy.page.fetch = async () => ({
       ok: true,
       type: 'basic',
-      url: 'https://shop.test/big.pdf',
+      url: 'https://example.com/big.pdf',
       headers: { get: () => 'application/pdf' },
       clone: () => ({ arrayBuffer: async () => chunk.buffer }),
     })
     spy.installCaptureDownloadSpy()
-    for (let index = 0; index < 3; index++) await spy.page.fetch('https://shop.test/big.pdf', {})
+    for (let index = 0; index < 3; index++) await spy.page.fetch('https://example.com/big.pdf', {})
     await new Promise(resolve => setTimeout(resolve, 0))
     const responses = spy.readCaptureDownloadSpy().responses
     // 8 MB + 8 MB fits the 20 MB budget; the third 8 MB body is not retained.
@@ -340,26 +340,26 @@ describe('capture download spy', () => {
     const spy = loadCaptureSpy()
     spy.installCaptureDownloadSpy()
     const xhr = new spy.page.XMLHttpRequest()
-    xhr.responseURL = 'https://shop.test/statement.pdf'
+    xhr.responseURL = 'https://example.com/statement.pdf'
     xhr.response = new Uint8Array([1, 2, 3]).buffer
     xhr.send()
     xhr.emitLoad()
     assert.deepEqual(spy.readCaptureDownloadSpy().responses.map(({ url, size }) => ({ url, size })), [
-      { url: 'https://shop.test/statement.pdf', size: 3 },
+      { url: 'https://example.com/statement.pdf', size: 3 },
     ])
-    assert.equal(spy.readCaptureDownloadResponseBytes('https://shop.test/statement.pdf').bytes, 3)
+    assert.equal(spy.readCaptureDownloadResponseBytes('https://example.com/statement.pdf').bytes, 3)
     spy.uninstallCaptureDownloadSpy()
 
     const htmlSpy = loadCaptureSpy()
     htmlSpy.page.fetch = async () => ({
       ok: true,
       type: 'basic',
-      url: 'https://shop.test/page.html',
+      url: 'https://example.com/page.html',
       headers: { get: () => 'text/html; charset=utf-8' },
       clone: () => ({ arrayBuffer: async () => new Uint8Array([60, 104, 116, 109, 108, 62]).buffer }),
     })
     htmlSpy.installCaptureDownloadSpy()
-    await htmlSpy.page.fetch('https://shop.test/page.html')
+    await htmlSpy.page.fetch('https://example.com/page.html')
     await new Promise(resolve => setTimeout(resolve, 0))
     assert.deepEqual(htmlSpy.readCaptureDownloadSpy().responses, [])
     htmlSpy.uninstallCaptureDownloadSpy()
@@ -382,7 +382,7 @@ describe('capture download spy', () => {
     spy.page.fetch = async () => ({
       ok: true,
       type: 'basic',
-      url: 'https://shop.test/file',
+      url: 'https://example.com/file',
       headers: { get: name => (name.toLowerCase() === 'content-type' ? currentMime : null) },
       clone: () => ({ arrayBuffer: async () => new Uint8Array([1]).buffer }),
     })
@@ -391,7 +391,7 @@ describe('capture download spy', () => {
     for (const mime of table) {
       currentMime = mime
       const before = spy.readCaptureDownloadSpy().responses.length
-      await spy.page.fetch('https://shop.test/file', {})
+      await spy.page.fetch('https://example.com/file', {})
       await new Promise(resolve => setTimeout(resolve, 0))
       decisions.push([mime, spy.readCaptureDownloadSpy().responses.length > before])
     }
@@ -539,7 +539,7 @@ function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClic
 }
 
 /** A fake chrome namespace plus the scripting and CDP stubs the capture calls. */
-function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https://shop.test/page' }, byteBudget } = {}) {
+function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https://example.com/page' }, byteBudget } = {}) {
   const listeners = { downloads: new Set(), tabs: new Set(), tabUpdates: new Set(), debugger: new Set() }
   const calls = { cancelled: [], erased: [], paused: [], resumed: [], removedFiles: [], removedTabs: [], commands: [], responseBodies: [] }
   const openedTabs = new Map()
@@ -703,8 +703,8 @@ describe('capture download orchestration', () => {
       click: env => env.tabDownload({
         id: 5,
         tabId: -1,
-        url: 'https://shop.test/invoices/42.pdf',
-        finalUrl: 'https://shop.test/invoices/42.pdf',
+        url: 'https://example.com/invoices/42.pdf',
+        finalUrl: 'https://example.com/invoices/42.pdf',
         mime: 'application/pdf',
         fileSize: 2_048,
       }),
@@ -713,8 +713,8 @@ describe('capture download orchestration', () => {
     assert.equal(result.captured, true)
     assert.equal(result.source, 'url')
     assert.equal(result.via, 'download')
-    assert.equal(result.url, 'https://shop.test/invoices/42.pdf')
-    assert.equal(result.sourceOrigin, 'https://shop.test')
+    assert.equal(result.url, 'https://example.com/invoices/42.pdf')
+    assert.equal(result.sourceOrigin, 'https://example.com')
     assert.equal(result.navigated, false)
     assert.equal(typeof result.captureId, 'string')
     // Paused, not cancelled, until the plugin reports the save.
@@ -732,7 +732,7 @@ describe('capture download orchestration', () => {
 
   it('resumes the download instead of erasing it when the workspace save fails', async () => {
     const environment = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 15, url: 'https://shop.test/invoices/15.pdf', mime: 'application/pdf' }),
+      click: env => env.tabDownload({ id: 15, url: 'https://example.com/invoices/15.pdf', mime: 'application/pdf' }),
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
     await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: false })
@@ -743,7 +743,7 @@ describe('capture download orchestration', () => {
 
   it('resumes the download when the plugin never reports the save', async () => {
     const environment = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 16, url: 'https://shop.test/invoices/16.pdf', mime: 'application/pdf' }),
+      click: env => env.tabDownload({ id: 16, url: 'https://example.com/invoices/16.pdf', mime: 'application/pdf' }),
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
     // The deadline is held in storage.local with an alarm, so it survives a
@@ -769,8 +769,8 @@ describe('capture download orchestration', () => {
     const environment = createCaptureEnvironment({ click: () => {} })
     environment.local.set('dsh-capture-download-cleanups', {
       'capture-lost': {
-        owned: [[201, { urls: ['https://shop.test/lost.pdf'] }]],
-        selectedUrl: 'https://shop.test/lost.pdf',
+        owned: [[201, { urls: ['https://example.com/lost.pdf'] }]],
+        selectedUrl: 'https://example.com/lost.pdf',
         deadline: Date.now() - 1,
       },
     })
@@ -787,10 +787,10 @@ describe('capture download orchestration', () => {
     environment.local.set('dsh-capture-download-cleanups', {
       'capture-restarted': {
         owned: [
-          [211, { urls: ['https://shop.test/saved.pdf'] }],
-          [212, { urls: ['https://shop.test/other.pdf'] }],
+          [211, { urls: ['https://example.com/saved.pdf'] }],
+          [212, { urls: ['https://example.com/other.pdf'] }],
         ],
-        selectedUrl: 'https://shop.test/saved.pdf',
+        selectedUrl: 'https://example.com/saved.pdf',
         deadline: Date.now() + 60_000,
       },
     })
@@ -821,12 +821,12 @@ describe('capture download orchestration', () => {
       click: env => {
         env.debuggerEvent('Network.responseReceived', {
           requestId: 'r1', type: 'XHR',
-          response: { url: 'https://api.shop.test/invoices/1', status: 200, mimeType: 'application/pdf', headers: {} },
+          response: { url: 'https://api.example.com/invoices/1', status: 200, mimeType: 'application/pdf', headers: {} },
         })
         env.debuggerEvent('Network.loadingFinished', { requestId: 'r1', encodedDataLength: bytes.length })
         // The page saves its fetched bytes a moment later, through a blob:.
         for (const start = Date.now(); Date.now() - start < 3;);
-        env.tabDownload({ id: 91, url: 'blob:https://shop.test/5e1c', mime: 'application/pdf' })
+        env.tabDownload({ id: 91, url: 'blob:https://example.com/5e1c', mime: 'application/pdf' })
       },
     })
     environment.responseBody({ body: bytes.toString('base64'), base64Encoded: true })
@@ -843,12 +843,12 @@ describe('capture download orchestration', () => {
       click: env => {
         env.debuggerEvent('Network.responseReceived', {
           requestId: 'r2', type: 'XHR',
-          response: { url: 'https://api.shop.test/invoices/2', status: 200, mimeType: 'application/pdf', headers: {} },
+          response: { url: 'https://api.example.com/invoices/2', status: 200, mimeType: 'application/pdf', headers: {} },
         })
         env.debuggerEvent('Network.loadingFinished', { requestId: 'r2', encodedDataLength: 10 })
         // A later, different download: not the file that was saved.
         for (const start = Date.now(); Date.now() - start < 3;);
-        env.tabDownload({ id: 92, url: 'blob:https://shop.test/other', mime: 'application/pdf' })
+        env.tabDownload({ id: 92, url: 'blob:https://example.com/other', mime: 'application/pdf' })
       },
     })
     environment.responseBody({ body: Buffer.from('%PDF-1.7 a').toString('base64'), base64Encoded: true })
@@ -863,13 +863,13 @@ describe('capture download orchestration', () => {
   it('erases only the saved file and resumes another download the click started', async () => {
     const environment = createCaptureEnvironment({
       click: env => {
-        env.tabDownload({ id: 17, url: 'https://shop.test/a.pdf', mime: 'application/pdf' })
-        env.tabDownload({ id: 18, url: 'https://shop.test/b.pdf', mime: 'application/pdf' })
+        env.tabDownload({ id: 17, url: 'https://example.com/a.pdf', mime: 'application/pdf' })
+        env.tabDownload({ id: 18, url: 'https://example.com/b.pdf', mime: 'application/pdf' })
       },
     })
     environment.downloadSizes = { 17: 100, 18: 200 }
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
-    assert.equal(result.url, 'https://shop.test/a.pdf')
+    assert.equal(result.url, 'https://example.com/a.pdf')
     const settled = await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: 100 })
     assert.deepEqual(environment.calls.erased, [17])
     assert.deepEqual(environment.calls.resumed, [18])
@@ -877,18 +877,18 @@ describe('capture download orchestration', () => {
   })
 
   it('leaves alone a same-site download another tab started at the same time', async () => {
-    // Two tabs on shop.test download at once. Only the clicked tab's debugger
+    // Two tabs on example.com download at once. Only the clicked tab's debugger
     // session reports its own download; the other tab's item shares the
     // origin and referrer but is never paused, erased, or captured.
     const environment = createCaptureEnvironment({
       click: env => {
-        env.download({ id: 61, tabId: 8, referrer: 'https://shop.test/page', url: 'https://shop.test/other.pdf', mime: 'application/pdf' })
-        env.debuggerEvent('Page.downloadWillBegin', { url: 'https://shop.test/other.pdf' }, 8)
-        env.tabDownload({ id: 62, referrer: 'https://shop.test/page', url: 'https://shop.test/mine.pdf', mime: 'application/pdf' })
+        env.download({ id: 61, tabId: 8, referrer: 'https://example.com/page', url: 'https://example.com/other.pdf', mime: 'application/pdf' })
+        env.debuggerEvent('Page.downloadWillBegin', { url: 'https://example.com/other.pdf' }, 8)
+        env.tabDownload({ id: 62, referrer: 'https://example.com/page', url: 'https://example.com/mine.pdf', mime: 'application/pdf' })
       },
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
-    assert.equal(result.url, 'https://shop.test/mine.pdf')
+    assert.equal(result.url, 'https://example.com/mine.pdf')
     assert.deepEqual(environment.calls.paused, [62])
     environment.downloadSizes = { 62: 300 }
     await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: 300 })
@@ -899,7 +899,7 @@ describe('capture download orchestration', () => {
     // Both tabs export the same endpoint and both items report the same size,
     // so only the ambiguity guard can prevent the erase: deleting the claimed
     // entry could delete the other tab's file, which the workspace never held.
-    const url = 'https://shop.test/export?format=csv'
+    const url = 'https://example.com/export?format=csv'
     const environment = createCaptureEnvironment({
       click: env => {
         env.download({ id: 81, tabId: 8, url, mime: 'text/csv', fileSize: 640 })
@@ -933,11 +933,11 @@ describe('capture download orchestration', () => {
       click: env => {
         env.debuggerEvent('Network.responseReceived', {
           requestId: 'r3', type: 'XHR',
-          response: { url: 'https://shop.test/api/invoice', status: 200, mimeType: 'application/pdf', headers: {} },
+          response: { url: 'https://example.com/api/invoice', status: 200, mimeType: 'application/pdf', headers: {} },
         })
         env.debuggerEvent('Network.loadingFinished', { requestId: 'r3', encodedDataLength: bytes.length })
         for (const start = Date.now(); Date.now() - start < 3;);
-        env.tabDownload({ id: 83, url: 'blob:https://shop.test/77', mime: 'application/pdf' })
+        env.tabDownload({ id: 83, url: 'blob:https://example.com/77', mime: 'application/pdf' })
       },
     })
     environment.responseBody({ body: bytes.toString('base64'), base64Encoded: true })
@@ -958,7 +958,7 @@ describe('capture download orchestration', () => {
     // finishing. Cancelling it then does nothing, and erasing the entry alone
     // would leave the PDF in the Downloads folder.
     const environment = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 87, url: 'https://shop.test/api/x', mime: 'application/pdf' }),
+      click: env => env.tabDownload({ id: 87, url: 'https://example.com/api/x', mime: 'application/pdf' }),
     })
     environment.downloadStates = { 87: 'complete' }
     environment.downloadSizes = { 87: 640 }
@@ -973,7 +973,7 @@ describe('capture download orchestration', () => {
     // A second fetch of a one-time URL can return other bytes, so the same URL
     // alone does not prove the workspace holds this file.
     const environment = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 95, url: 'https://shop.test/once.pdf', mime: 'application/pdf' }),
+      click: env => env.tabDownload({ id: 95, url: 'https://example.com/once.pdf', mime: 'application/pdf' }),
     })
     environment.downloadStates = { 95: 'complete' }
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
@@ -991,12 +991,12 @@ describe('capture download orchestration', () => {
       click: env => {
         env.debuggerEvent('Network.responseReceived', {
           requestId: 'rs', type: 'XHR',
-          response: { url: 'https://shop.test/api/a', status: 200, mimeType: 'application/pdf', headers: {} },
+          response: { url: 'https://example.com/api/a', status: 200, mimeType: 'application/pdf', headers: {} },
         })
         env.debuggerEvent('Network.loadingFinished', { requestId: 'rs', encodedDataLength: bytes.length })
         for (const start = Date.now(); Date.now() - start < 3;);
-        env.tabDownload({ id: 96, url: 'blob:https://shop.test/a', mime: 'application/pdf' })
-        env.tabDownload({ id: 97, url: 'blob:https://shop.test/b', mime: 'application/pdf' })
+        env.tabDownload({ id: 96, url: 'blob:https://example.com/a', mime: 'application/pdf' })
+        env.tabDownload({ id: 97, url: 'blob:https://example.com/b', mime: 'application/pdf' })
       },
     })
     environment.responseBody({ body: bytes.toString('base64'), base64Encoded: true })
@@ -1018,11 +1018,11 @@ describe('capture download orchestration', () => {
       click: env => {
         env.debuggerEvent('Network.responseReceived', {
           requestId: 'ru', type: 'XHR',
-          response: { url: 'https://shop.test/api/u', status: 200, mimeType: 'application/pdf', headers: {} },
+          response: { url: 'https://example.com/api/u', status: 200, mimeType: 'application/pdf', headers: {} },
         })
         env.debuggerEvent('Network.loadingFinished', { requestId: 'ru', encodedDataLength: bytes.length })
-        env.tabDownload({ id: 96, url: 'blob:https://shop.test/a', mime: 'application/pdf' })
-        env.tabDownload({ id: 97, url: 'blob:https://shop.test/b', mime: 'application/pdf' })
+        env.tabDownload({ id: 96, url: 'blob:https://example.com/a', mime: 'application/pdf' })
+        env.tabDownload({ id: 97, url: 'blob:https://example.com/b', mime: 'application/pdf' })
       },
     })
     environment.responseBody({ body: bytes.toString('base64'), base64Encoded: true })
@@ -1041,13 +1041,13 @@ describe('capture download orchestration', () => {
     // without it the capture would have to keep both.
     const environment = createCaptureEnvironment({
       click: env => {
-        env.tabDownload({ id: 17, url: 'https://shop.test/a.pdf', mime: 'application/pdf' })
-        env.tabDownload({ id: 18, url: 'https://shop.test/b.pdf', mime: 'application/pdf' })
+        env.tabDownload({ id: 17, url: 'https://example.com/a.pdf', mime: 'application/pdf' })
+        env.tabDownload({ id: 18, url: 'https://example.com/b.pdf', mime: 'application/pdf' })
       },
     })
     environment.downloadSizes = { 17: 100, 18: 100 }
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
-    assert.equal(result.url, 'https://shop.test/a.pdf')
+    assert.equal(result.url, 'https://example.com/a.pdf')
     const settled = await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: 100 })
     assert.deepEqual(environment.calls.erased, [17])
     assert.deepEqual(environment.calls.resumed, [18])
@@ -1059,8 +1059,8 @@ describe('capture download orchestration', () => {
     // choose between them, so neither is removed.
     const environment = createCaptureEnvironment({
       click: env => {
-        env.tabDownload({ id: 27, url: 'https://shop.test/same.pdf', mime: 'application/pdf' })
-        env.tabDownload({ id: 28, url: 'https://shop.test/same.pdf', mime: 'application/pdf' })
+        env.tabDownload({ id: 27, url: 'https://example.com/same.pdf', mime: 'application/pdf' })
+        env.tabDownload({ id: 28, url: 'https://example.com/same.pdf', mime: 'application/pdf' })
       },
     })
     environment.downloadSizes = { 27: 100, 28: 100 }
@@ -1078,7 +1078,7 @@ describe('capture download orchestration', () => {
     const bytes = Buffer.from('%PDF-1.7 sized')
     const environment = createCaptureEnvironment({
       click: env => env.tabDownload({
-        id: 99, url: 'https://shop.test/report.csv', mime: 'application/pdf', fileSize: bytes.length,
+        id: 99, url: 'https://example.com/report.csv', mime: 'application/pdf', fileSize: bytes.length,
       }),
     })
     environment.downloadSizes = { 99: bytes.length + 40 }
@@ -1091,7 +1091,7 @@ describe('capture download orchestration', () => {
 
   it('reports a copy it could not remove instead of claiming it cleaned up', async () => {
     const environment = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 88, url: 'https://shop.test/locked.pdf', mime: 'application/pdf' }),
+      click: env => env.tabDownload({ id: 88, url: 'https://example.com/locked.pdf', mime: 'application/pdf' }),
     })
     environment.downloadStates = { 88: 'complete' }
     environment.downloadSizes = { 88: 320 }
@@ -1108,7 +1108,7 @@ describe('capture download orchestration', () => {
     // erase only leaves a dead list entry and must not be reported as a file
     // left in Downloads.
     const environment = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 89, url: 'https://shop.test/gone.pdf', mime: 'application/pdf' }),
+      click: env => env.tabDownload({ id: 89, url: 'https://example.com/gone.pdf', mime: 'application/pdf' }),
     })
     environment.downloadStates = { 89: 'complete' }
     environment.downloadSizes = { 89: 320 }
@@ -1124,21 +1124,21 @@ describe('capture download orchestration', () => {
     // carry a token, so only its origin and path are persisted.
     const environment = createCaptureEnvironment({
       click: env => env.tabDownload({
-        id: 90, url: 'https://shop.test/dl?token=secret-123&expires=99', mime: 'application/pdf',
+        id: 90, url: 'https://example.com/dl?token=secret-123&expires=99', mime: 'application/pdf',
       }),
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
     const stored = JSON.stringify(environment.local.get('dsh-capture-download-cleanups'))
     assert.ok(!stored.includes('secret-123'), 'no token is written to storage.local')
     assert.ok(!stored.includes('?token='), 'no query string is written to storage.local')
-    assert.ok(stored.includes('https://shop.test/dl'), 'the origin and path remain for the URL tiebreaker')
+    assert.ok(stored.includes('https://example.com/dl'), 'the origin and path remain for the URL tiebreaker')
     assert.equal(result.captured, true)
   })
 
   it('records the capture before the first pause, so a restart can resume it', async () => {
     let recordedBeforePause
     const environment = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 98, url: 'https://shop.test/r.pdf', mime: 'application/pdf' }),
+      click: env => env.tabDownload({ id: 98, url: 'https://example.com/r.pdf', mime: 'application/pdf' }),
     })
     environment.beforePause = () => {
       const stored = environment.local.get('dsh-capture-download-cleanups') ?? {}
@@ -1163,7 +1163,7 @@ describe('capture download orchestration', () => {
     // The page's file finished before it could be paused. A restarting worker
     // must know it is complete, or it would try to resume a finished download.
     const environment = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 99, url: 'https://shop.test/fast.pdf', mime: 'application/pdf' }),
+      click: env => env.tabDownload({ id: 99, url: 'https://example.com/fast.pdf', mime: 'application/pdf' }),
     })
     environment.pauseFails = true
     environment.downloadStates = { 99: 'complete' }
@@ -1172,12 +1172,12 @@ describe('capture download orchestration', () => {
     // record is already settled at this point.
     const record = environment.local.get('dsh-capture-download-cleanups')?.[result.captureId]
     const owned = record?.owned.find(([id]) => id === 99)
-    assert.deepEqual(owned?.[1], { urls: ['https://shop.test/fast.pdf'], completed: true })
+    assert.deepEqual(owned?.[1], { urls: ['https://example.com/fast.pdf'], completed: true })
   })
 
   it('drops the record only after settling, and serializes concurrent updates', async () => {
     const first = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 101, url: 'https://shop.test/1.pdf', mime: 'application/pdf' }),
+      click: env => env.tabDownload({ id: 101, url: 'https://example.com/1.pdf', mime: 'application/pdf' }),
     })
     const firstResult = await first.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
     // A worker that stops while settling: the record is deleted only after the
@@ -1194,8 +1194,8 @@ describe('capture download orchestration', () => {
     // Two captures racing to write the store both survive.
     const env = createCaptureEnvironment({
       click: e => {
-        e.tabDownload({ id: 111, url: 'https://shop.test/x.pdf', mime: 'application/pdf' })
-        e.tabDownload({ id: 112, url: 'https://shop.test/y.pdf', mime: 'application/pdf' })
+        e.tabDownload({ id: 111, url: 'https://example.com/x.pdf', mime: 'application/pdf' })
+        e.tabDownload({ id: 112, url: 'https://example.com/y.pdf', mime: 'application/pdf' })
       },
     })
     env.slowSession = true
@@ -1223,11 +1223,11 @@ describe('capture download orchestration', () => {
     // never claimed, so its copy is never removed from Downloads.
     const bytes = Buffer.from('%PDF-1.7 bouygues')
     const environment = createCaptureEnvironment({ click: () => {} })
-    environment.responses = [{ url: 'https://api.shop.test/invoice/1', type: 'application/pdf', size: bytes.length, at: 1 }]
+    environment.responses = [{ url: 'https://api.example.com/invoice/1', type: 'application/pdf', size: bytes.length, at: 1 }]
     environment.responsePayload = () => ({ base64: bytes.toString('base64'), bytes: bytes.length, contentType: 'application/pdf' })
     // The page's own download starts while the capture is still listening.
     setTimeout(() => environment.tabDownload({
-      id: 121, url: 'blob:https://shop.test/late', mime: 'application/pdf',
+      id: 121, url: 'blob:https://example.com/late', mime: 'application/pdf',
     }), 60)
     environment.downloadSizes = { 121: bytes.length }
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
@@ -1241,7 +1241,7 @@ describe('capture download orchestration', () => {
   it('leaves a download this tool could never fetch to Chrome, without pausing it', async () => {
     const environment = createCaptureEnvironment({
       click: env => env.tabDownload({
-        id: 88, url: 'https://shop.test/huge.iso', mime: 'application/octet-stream', fileSize: 40 * 1024 * 1024,
+        id: 88, url: 'https://example.com/huge.iso', mime: 'application/octet-stream', fileSize: 40 * 1024 * 1024,
       }),
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 200 })
@@ -1257,8 +1257,8 @@ describe('capture download orchestration', () => {
     // Room for one candidate only.
     const environment = createCaptureEnvironment({ click: () => {}, byteBudget: first.length + 4 })
     environment.responses = [
-      { url: 'https://shop.test/a.pdf', type: 'application/pdf', size: first.length, at: 1 },
-      { url: 'https://shop.test/b.pdf', type: 'application/pdf', size: second.length, at: 2 },
+      { url: 'https://example.com/a.pdf', type: 'application/pdf', size: first.length, at: 1 },
+      { url: 'https://example.com/b.pdf', type: 'application/pdf', size: second.length, at: 2 },
     ]
     const payloads = [first, second]
     environment.responsePayload = () => {
@@ -1276,7 +1276,7 @@ describe('capture download orchestration', () => {
 
   it('never removes a completed download when the save fails', async () => {
     const environment = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 84, url: 'https://shop.test/tiny.pdf', mime: 'application/pdf' }),
+      click: env => env.tabDownload({ id: 84, url: 'https://example.com/tiny.pdf', mime: 'application/pdf' }),
     })
     environment.pauseFails = true
     environment.downloadStates = { 84: 'complete' }
@@ -1294,11 +1294,11 @@ describe('capture download orchestration', () => {
       click: env => {
         env.debuggerEvent('Network.responseReceived', {
           requestId: 'r4', type: 'XHR',
-          response: { url: 'https://shop.test/api/a', status: 200, mimeType: 'application/pdf', headers: {} },
+          response: { url: 'https://example.com/api/a', status: 200, mimeType: 'application/pdf', headers: {} },
         })
         env.debuggerEvent('Network.loadingFinished', { requestId: 'r4', encodedDataLength: 5 })
         for (const start = Date.now(); Date.now() - start < 3;);
-        env.tabDownload({ id: 86, url: 'blob:https://shop.test/other', mime: 'application/pdf' })
+        env.tabDownload({ id: 86, url: 'blob:https://example.com/other', mime: 'application/pdf' })
       },
     })
     environment.responseBody({ body: Buffer.from('%PDF-').toString('base64'), base64Encoded: true })
@@ -1313,7 +1313,7 @@ describe('capture download orchestration', () => {
 
   it('leaves a download that completed before the pause and failed to be tracked', async () => {
     const environment = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 85, url: 'https://shop.test/x.pdf', mime: 'application/pdf' }),
+      click: env => env.tabDownload({ id: 85, url: 'https://example.com/x.pdf', mime: 'application/pdf' }),
     })
     environment.pauseFails = true
     environment.downloadStates = { 85: 'interrupted' }
@@ -1326,18 +1326,18 @@ describe('capture download orchestration', () => {
   it('confirms a download whose onCreated arrived before the tab reported it', async () => {
     const environment = createCaptureEnvironment({
       click: env => {
-        env.download({ id: 63, url: 'https://shop.test/late.pdf', mime: 'application/pdf' })
-        env.debuggerEvent('Page.downloadWillBegin', { url: 'https://shop.test/late.pdf' })
+        env.download({ id: 63, url: 'https://example.com/late.pdf', mime: 'application/pdf' })
+        env.debuggerEvent('Page.downloadWillBegin', { url: 'https://example.com/late.pdf' })
       },
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
-    assert.equal(result.url, 'https://shop.test/late.pdf')
+    assert.equal(result.url, 'https://example.com/late.pdf')
     assert.deepEqual(environment.calls.paused, [63])
   })
 
   it('ignores a same-site download confirmed by no tab even with a matching referrer', async () => {
     const environment = createCaptureEnvironment({
-      click: env => env.download({ id: 6, referrer: 'https://shop.test/page', url: 'https://shop.test/files/a.pdf', mime: 'application/pdf' }),
+      click: env => env.download({ id: 6, referrer: 'https://example.com/page', url: 'https://example.com/files/a.pdf', mime: 'application/pdf' }),
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 200 })
     assert.equal(result.captured, false)
@@ -1352,7 +1352,7 @@ describe('capture download orchestration', () => {
           requestId: 'r1',
           type: 'XHR',
           response: {
-            url: 'https://shop.test/api/documents/1',
+            url: 'https://example.com/api/documents/1',
             status: 200,
             mimeType: 'application/pdf',
             headers: { 'content-type': 'application/pdf', 'content-disposition': 'attachment; filename="facture.pdf"' },
@@ -1370,7 +1370,7 @@ describe('capture download orchestration', () => {
     assert.equal(result.contentDisposition, 'attachment; filename="facture.pdf"')
     assert.equal(result.bytes, Buffer.byteLength('%PDF-1.7 x'))
     assert.equal(Buffer.from(result.base64, 'base64').toString(), '%PDF-1.7 x')
-    assert.equal(result.sourceOrigin, 'https://shop.test')
+    assert.equal(result.sourceOrigin, 'https://example.com')
     assert.ok(environment.calls.commands.includes('Network.getResponseBody'))
   })
 
@@ -1385,7 +1385,7 @@ describe('capture download orchestration', () => {
           requestId: 'zip',
           type: 'XHR',
           response: {
-            url: 'https://shop.test/api/download?id=42',
+            url: 'https://example.com/api/download?id=42',
             status: 200,
             mimeType: 'application/octet-stream',
             headers: {
@@ -1407,7 +1407,7 @@ describe('capture download orchestration', () => {
     assert.equal(result.captured, true)
     assert.equal(result.via, 'response')
     assert.equal(result.suggestedFileName, 'invoice.zip')
-    assert.equal(result.sourceOrigin, 'https://shop.test')
+    assert.equal(result.sourceOrigin, 'https://example.com')
   })
 
   it('fails closed when an HTML response declares a name accept does not match', async () => {
@@ -1420,7 +1420,7 @@ describe('capture download orchestration', () => {
           requestId: 'page',
           type: 'XHR',
           response: {
-            url: 'https://shop.test/api/download?id=43',
+            url: 'https://example.com/api/download?id=43',
             status: 200,
             mimeType: 'text/html',
             headers: { 'content-type': 'text/html', 'content-disposition': 'attachment; filename="invoice.pdf"' },
@@ -1443,13 +1443,13 @@ describe('capture download orchestration', () => {
         env.debuggerEvent('Network.responseReceived', {
           requestId: 'image',
           type: 'Image',
-          response: { url: 'https://shop.test/spinner.png', status: 200, mimeType: 'image/png', headers: {} },
+          response: { url: 'https://example.com/spinner.png', status: 200, mimeType: 'image/png', headers: {} },
         })
         env.debuggerEvent('Network.loadingFinished', { requestId: 'image', encodedDataLength: 100 })
         env.debuggerEvent('Network.responseReceived', {
           requestId: 'pdf',
           type: 'XHR',
-          response: { url: 'https://shop.test/bill.pdf', status: 200, mimeType: 'application/pdf', headers: {} },
+          response: { url: 'https://example.com/bill.pdf', status: 200, mimeType: 'application/pdf', headers: {} },
         })
         env.debuggerEvent('Network.loadingFinished', { requestId: 'pdf', encodedDataLength: 200 })
       },
@@ -1474,7 +1474,7 @@ describe('capture download orchestration', () => {
         env.debuggerEvent('Network.responseReceived', {
           requestId: 'page',
           type: 'Document',
-          response: { url: 'https://shop.test/signin', status: 200, mimeType: 'text/html', headers: {} },
+          response: { url: 'https://example.com/signin', status: 200, mimeType: 'text/html', headers: {} },
         })
         env.debuggerEvent('Network.loadingFinished', { requestId: 'page', encodedDataLength: 400 })
       },
@@ -1486,7 +1486,7 @@ describe('capture download orchestration', () => {
 
   it('reports navigated when the main frame reloads during the capture', async () => {
     const environment = createCaptureEnvironment({
-      click: env => env.debuggerEvent('Page.frameNavigated', { frame: { id: '1', url: 'https://shop.test/page' } }),
+      click: env => env.debuggerEvent('Page.frameNavigated', { frame: { id: '1', url: 'https://example.com/page' } }),
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 200 })
     assert.deepEqual(result, { captured: false, reason: 'no file within 200 ms', navigated: true, clicked: true, unsafeDownloads: false })
@@ -1586,7 +1586,7 @@ describe('capture download orchestration', () => {
   })
 
   it('reads a page-created blob inside the page and restores the spy', async () => {
-    const blobUrl = 'blob:https://shop.test/3f1c2b7e'
+    const blobUrl = 'blob:https://example.com/3f1c2b7e'
     const bytes = Buffer.from('%PDF-1.4 blob')
     const environment = createCaptureEnvironment({
       click: env => {
@@ -1613,7 +1613,7 @@ describe('capture download orchestration', () => {
   })
 
   it('attributes a download a noopener popup started, and keeps its suggested name', async () => {
-    const popupUrl = 'https://shop.test/getDoc?orderId=42&docId=7'
+    const popupUrl = 'https://example.com/getDoc?orderId=42&docId=7'
     const environment = createCaptureEnvironment({
       click: env => {
         // window.open with noopener: the clicked tab reports the popup URL,
@@ -1629,7 +1629,7 @@ describe('capture download orchestration', () => {
     assert.equal(result.captured, true)
     assert.equal(result.source, 'url')
     assert.equal(result.suggestedFileName, 'tax-invoice.pdf')
-    assert.equal(result.sourceOrigin, 'https://shop.test')
+    assert.equal(result.sourceOrigin, 'https://example.com')
     assert.deepEqual(environment.calls.paused, [8])
     // The popup is confirmed as the click's, so it is closed.
     assert.ok(environment.calls.removedTabs.includes(9))
@@ -1640,8 +1640,8 @@ describe('capture download orchestration', () => {
       click: env => {
         env.tabOpened({ id: 51, pendingUrl: 'https://news.test/' }, { id: 51, url: 'https://news.test/' })
         env.tabUpdated(51, { url: 'https://news.test/article.pdf' }, { id: 51, url: 'https://news.test/article.pdf' })
-        env.tabOpened({ id: 52 }, { id: 52, url: 'https://shop.test/other' })
-        env.download({ id: 53, url: 'https://shop.test/other.pdf', mime: 'application/pdf' })
+        env.tabOpened({ id: 52 }, { id: 52, url: 'https://example.com/other' })
+        env.download({ id: 53, url: 'https://example.com/other.pdf', mime: 'application/pdf' })
       },
     })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 200 })
@@ -1654,10 +1654,10 @@ describe('capture download orchestration', () => {
   it('reads a blob the page created through its download anchor and keeps the anchor name', async () => {
     const bytes = Buffer.from('%PDF-1.7 fetched')
     const environment = createCaptureEnvironment({ click: () => {} })
-    environment.anchors = [{ href: 'blob:https://shop.test/1', download: 'facture-42.pdf', at: 5 }]
+    environment.anchors = [{ href: 'blob:https://example.com/1', download: 'facture-42.pdf', at: 5 }]
     environment.blobPayload = () => ({
       via: 'page',
-      finalUrl: 'blob:https://shop.test/1',
+      finalUrl: 'blob:https://example.com/1',
       contentType: 'application/pdf',
       contentDisposition: '',
       bytes: bytes.length,
@@ -1672,11 +1672,11 @@ describe('capture download orchestration', () => {
 
   it('reports a plain page anchor link as an anchor capture, not a blob', async () => {
     const environment = createCaptureEnvironment({ click: () => {} })
-    environment.anchors = [{ href: 'https://shop.test/invoice.pdf', download: 'invoice.pdf', at: 5 }]
+    environment.anchors = [{ href: 'https://example.com/invoice.pdf', download: 'invoice.pdf', at: 5 }]
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
     assert.equal(result.captured, true)
     assert.equal(result.via, 'anchor')
-    assert.equal(result.url, 'https://shop.test/invoice.pdf')
+    assert.equal(result.url, 'https://example.com/invoice.pdf')
   })
 
   it('accepts a blob download by the anchor name an extension list matches', async () => {
@@ -1684,10 +1684,10 @@ describe('capture download orchestration', () => {
     // that this is the .zip the caller asked for.
     const bytes = Buffer.from('PK\u0003\u0004 zip body')
     const environment = createCaptureEnvironment({ click: () => {} })
-    environment.anchors = [{ href: 'blob:https://shop.test/9f2c', download: 'invoice.zip', at: 5 }]
+    environment.anchors = [{ href: 'blob:https://example.com/9f2c', download: 'invoice.zip', at: 5 }]
     environment.blobPayload = () => ({
       via: 'page',
-      finalUrl: 'blob:https://shop.test/9f2c',
+      finalUrl: 'blob:https://example.com/9f2c',
       contentType: 'application/octet-stream',
       contentDisposition: '',
       bytes: bytes.length,
@@ -1704,7 +1704,7 @@ describe('capture download orchestration', () => {
   it('reads a response body recorded by the page fetch spy', async () => {
     const bytes = Buffer.from('%PDF-1.7 page-fetch')
     const environment = createCaptureEnvironment({ click: () => {} })
-    environment.responses = [{ url: 'https://shop.test/invoice.pdf', type: 'application/pdf', size: bytes.length, at: 5 }]
+    environment.responses = [{ url: 'https://example.com/invoice.pdf', type: 'application/pdf', size: bytes.length, at: 5 }]
     environment.responsePayload = () => ({ base64: bytes.toString('base64'), bytes: bytes.length, contentType: 'application/pdf' })
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
     assert.equal(result.captured, true)
@@ -1766,7 +1766,7 @@ describe('capture download orchestration', () => {
   it('leaves a download the accept list rejects to Chrome instead of erasing it', async () => {
     const environment = createCaptureEnvironment({
       click: env => env.tabDownload({
-        id: 45, url: 'https://shop.test/invoices/42.pdf', mime: 'application/pdf',
+        id: 45, url: 'https://example.com/invoices/42.pdf', mime: 'application/pdf',
       }),
     })
     const result = await environment.api.captureDownload({
@@ -1799,7 +1799,7 @@ describe('capture download orchestration', () => {
 
   it('keeps the shared Page domain enabled so a later dialog is still reported', async () => {
     const environment = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 71, url: 'https://shop.test/x.pdf', mime: 'application/pdf' }),
+      click: env => env.tabDownload({ id: 71, url: 'https://example.com/x.pdf', mime: 'application/pdf' }),
     })
     await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
     assert.equal(environment.calls.commands.includes('Page.disable'), false)
@@ -1811,7 +1811,7 @@ describe('capture download orchestration', () => {
     // no candidate is selectable: the finally must resume it and drop its record.
     const environment = createCaptureEnvironment({
       click: env => env.tabDownload({
-        id: 72, url: 'https://shop.test/report.csv', mime: 'application/pdf', fileSize: 2_048,
+        id: 72, url: 'https://example.com/report.csv', mime: 'application/pdf', fileSize: 2_048,
       }),
       byteBudget: 0,
     })
@@ -1831,9 +1831,9 @@ describe('capture download orchestration', () => {
     const bytes = Buffer.from('%PDF-1.7 abort')
     const controller = new AbortController()
     const environment = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 301, url: 'blob:https://shop.test/late', mime: 'application/pdf' }),
+      click: env => env.tabDownload({ id: 301, url: 'blob:https://example.com/late', mime: 'application/pdf' }),
     })
-    environment.responses = [{ url: 'https://shop.test/invoice.pdf', type: 'application/pdf', size: bytes.length, at: 1 }]
+    environment.responses = [{ url: 'https://example.com/invoice.pdf', type: 'application/pdf', size: bytes.length, at: 1 }]
     environment.responsePayload = () => ({ base64: bytes.toString('base64'), bytes: bytes.length, contentType: 'application/pdf' })
     setTimeout(() => controller.abort(), 60)
     await assert.rejects(
@@ -1851,10 +1851,10 @@ describe('capture download orchestration', () => {
     const bytes = Buffer.from('%PDF-1.7 owned already')
     const environment = createCaptureEnvironment({
       click: env => env.tabDownload({
-        id: 130, url: 'https://shop.test/invoice.pdf', mime: 'application/pdf', fileSize: bytes.length,
+        id: 130, url: 'https://example.com/invoice.pdf', mime: 'application/pdf', fileSize: bytes.length,
       }),
     })
-    environment.responses = [{ url: 'https://shop.test/invoice.pdf', type: 'application/pdf', size: bytes.length, at: 1 }]
+    environment.responses = [{ url: 'https://example.com/invoice.pdf', type: 'application/pdf', size: bytes.length, at: 1 }]
     environment.responsePayload = () => ({ base64: bytes.toString('base64'), bytes: bytes.length, contentType: 'application/pdf' })
     environment.downloadSizes = { 130: bytes.length }
     const startedAt = Date.now()
@@ -1867,7 +1867,7 @@ describe('capture download orchestration', () => {
 
   it('returns as soon as the click\'s own download is claimed', async () => {
     const environment = createCaptureEnvironment({
-      click: env => env.tabDownload({ id: 122, url: 'https://shop.test/x.pdf', mime: 'application/pdf' }),
+      click: env => env.tabDownload({ id: 122, url: 'https://example.com/x.pdf', mime: 'application/pdf' }),
     })
     environment.downloadSizes = { 122: 900 }
     const startedAt = Date.now()
@@ -1885,10 +1885,10 @@ describe('capture download orchestration', () => {
     // arrives while the tail is still listening and must not be paused.
     const bytes = Buffer.from('%PDF-1.7 tail')
     const environment = createCaptureEnvironment({ click: () => {} })
-    environment.responses = [{ url: 'https://shop.test/invoice.pdf', type: 'application/pdf', size: bytes.length, at: 1 }]
+    environment.responses = [{ url: 'https://example.com/invoice.pdf', type: 'application/pdf', size: bytes.length, at: 1 }]
     environment.responsePayload = () => ({ base64: bytes.toString('base64'), bytes: bytes.length, contentType: 'application/pdf' })
     setTimeout(() => environment.download({
-      id: 123, url: 'https://shop.test/other.pdf', mime: 'application/pdf', fileSize: bytes.length,
+      id: 123, url: 'https://example.com/other.pdf', mime: 'application/pdf', fileSize: bytes.length,
     }), 20)
     environment.downloadSizes = { 123: bytes.length }
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 })
@@ -1927,7 +1927,7 @@ describe('capture download and later dialogs', () => {
           session: { async get() { return {} }, async set() {}, async remove() {} },
         },
         alarms: { async create() {}, async clear() {} },
-        tabs: { async get() { return { id: 42, url: 'https://shop.test/' } }, async sendMessage() {}, onCreated: listenerSet(), onUpdated: listenerSet() },
+        tabs: { async get() { return { id: 42, url: 'https://example.com/' } }, async sendMessage() {}, onCreated: listenerSet(), onUpdated: listenerSet() },
         downloads: { onCreated: listenerSet() },
         scripting: { async executeScript() { throw new Error('no injection in this test') } },
         debugger: {
@@ -1937,7 +1937,7 @@ describe('capture download and later dialogs', () => {
             if (method === 'Page.enable') pageEnabled = true
             if (method === 'Page.disable') pageEnabled = false
             if (method === 'Runtime.evaluate' && params.expression === 'confirm("Delete?")') {
-              if (pageEnabled) emit('Page.javascriptDialogOpening', { type: 'confirm', url: 'https://shop.test/', message: 'Delete?' })
+              if (pageEnabled) emit('Page.javascriptDialogOpening', { type: 'confirm', url: 'https://example.com/', message: 'Delete?' })
               return new Promise(() => {})
             }
             if (method === 'Runtime.evaluate') return { result: { value: { width: 800, height: 600 } } }

@@ -7,7 +7,9 @@ import { describe, it } from 'node:test'
 // decodes a data: URL into a blob: URL inside the page. Run that exact
 // expression, as written in the skill, and compare its bytes with Node's own
 // Fetch-standard data: URL decoder.
-const skill = await readFile(new URL('../skills/chrome-browser/SKILL.md', import.meta.url), 'utf8')
+const skillText = await readFile(new URL('../skills/chrome-browser/SKILL.md', import.meta.url), 'utf8')
+// Normalize CRLF so the fenced-block regex below works on a Windows checkout.
+const skill = skillText.replace(/\r\n/gu, '\n')
 const section = skill.slice(skill.indexOf('If the page gives you a `data:` URL'))
 const recipe = JSON.parse(/```json\n(.*)\n```/u.exec(section)[1]).expression
 assert.match(recipe, /\('a\[download\]', 'href'\)$/u, 'the documented call ends with its selector and attribute arguments')
@@ -16,7 +18,7 @@ const recipeFunction = recipe.slice(0, recipe.lastIndexOf('(')).replace(/^\(|\)$
 /** Evaluate the documented recipe against one element holding `value` in `attribute`. */
 function runRecipe({ selector = '#file', attribute = 'href', value }) {
   const document = {
-    baseURI: 'https://shop.test/invoices/',
+    baseURI: 'https://example.com/invoices/',
     querySelector: query => (query === selector && value !== undefined
       ? { getAttribute: name => (name === attribute ? value : null) }
       : null),
@@ -74,8 +76,8 @@ describe('the skill data: URL recipe', () => {
   })
 
   it('refuses an element without a data: URL, or a missing element', () => {
-    assert.throws(() => runRecipe({ value: 'https://shop.test/a.pdf' }), /^TypeError: #file has no data: URL in its href attribute$/u)
-    assert.throws(() => runRecipe({ value: 'blob:https://shop.test/abc' }), /has no data: URL/u)
+    assert.throws(() => runRecipe({ value: 'https://example.com/a.pdf' }), /^TypeError: #file has no data: URL in its href attribute$/u)
+    assert.throws(() => runRecipe({ value: 'blob:https://example.com/abc' }), /has no data: URL/u)
     assert.throws(() => runRecipe({ value: undefined }), /has no data: URL/u)
   })
 

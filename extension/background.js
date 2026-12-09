@@ -4,7 +4,7 @@ import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } fro
 import { normalizeText, selectElementTarget, validateTargetDeclaration } from './element-target.js'
 import { SENSITIVE_QUERY_KEY, elideDataUrl, sanitizeEvaluationValue } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
-import { NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage } from './tab-load.js'
+import { NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage } from './tab-load.js'
 
 const AUTHORIZE_PATH = '/dsh-browser-extension/authorize'
 const CONNECT_PATH = '/dsh-browser-extension/connect'
@@ -2693,11 +2693,18 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     case 'tabs.open': {
       const url = httpUrl(params.url)
       requireDomainAccess(policy, url)
+      // A plugin older than this extension sends neither waitForLoad nor
+      // timeoutMs. Its open returned the created tab and never reported load
+      // state, so keep that shape rather than silently turning every open into
+      // a blocking wait.
+      const legacyPlugin = params.waitForLoad === undefined && params.timeoutMs === undefined
       const waitForLoad = params.waitForLoad !== false
-      const timeoutMs = Number.isSafeInteger(params.timeoutMs)
-        && params.timeoutMs >= 1 && params.timeoutMs <= NAVIGATION_TIMEOUT_MS
-        ? params.timeoutMs
-        : TABS_OPEN_TIMEOUT_MS
+      const timeoutMs = legacyPlugin
+        ? NAVIGATION_TIMEOUT_MS
+        : params.timeoutMs === undefined ? TABS_OPEN_TIMEOUT_MS : params.timeoutMs
+      if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > NAVIGATION_TIMEOUT_MS) {
+        throw new Error('timeoutMs must be an integer between 1 and ' + String(NAVIGATION_TIMEOUT_MS))
+      }
       // Site access must see where the new tab lands before it is reported, so
       // it cannot return before the load. Refuse before any tab is created.
       if (policy.mode !== 'off' && !waitForLoad) {
@@ -2707,10 +2714,20 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       if (policy.mode !== 'off') {
         // Bounded by the caller's timeout; a timeout or cancellation rejects,
         // so an unchecked destination is never reported as loaded. Cancellation
-        // closes the tab too: its destination was never checked.
+        // closes the tab too: its destination was never checked. That close is
+        // a base-PR security trade-off and applies to a legacy caller as well.
+        // It is a deliberate deviation from pre-PR behaviour, which left the
+        // denied tab open; the error text for a closed or failed wait also
+        // differs now, so this branch is not a byte-for-byte reproduction.
         let finalTab
         try {
           finalTab = await navigateTabAndWait(tab.id, url, signal, true, timeoutMs)
+          // A failed navigation shows Chrome's error document, which is not an
+          // http(s) destination; say the load failed rather than letting the
+          // domain filter report it as a blocked site.
+          if (isFailedPage(finalTab)) {
+            throw new Error('The opened page failed to load: Chrome showed its error page instead of ' + url + '.')
+          }
           requireTabDomainAccess(policy, finalTab)
         } catch (error) {
           // A tab whose destination is denied or was never checked must not be
@@ -2720,12 +2737,21 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           if (await closeTabIfOpen(tab.id)) throw error
           throw new Error(`${error?.message ?? String(error)}. The tab it opened (tabId ${tab.id}) could not be closed and is still open; ask the user to close it in Chrome.`, { cause: error })
         }
+        // A legacy plugin does not read a loaded field; keep its old shape.
+        // The url fallback is the requested URL where the pre-PR extension
+        // returned the empty string a loading tab reports. The old plugin
+        // forwarded the whole reply to the model, so that value was visible;
+        // it is more informative now and no caller branches on it.
+        if (legacyPlugin) return { tabId: tab.id, url: finalTab.url || url, title: finalTab.title ?? '' }
         return { tabId: tab.id, url: finalTab.url || url, title: finalTab.title ?? '', loaded: true }
       }
       // A tab still loading reports url '', so fall back to the requested URL.
-      if (!waitForLoad) {
-        // No wait happened, so there is no load state to report.
-        return { tabId: tab.id, url: tab.url || url, title: tab.title ?? '', waited: false }
+      if (!waitForLoad || legacyPlugin) {
+        // No wait happened, so there is no load state to report. A legacy
+        // plugin has no waited field to read, so its old shape is unchanged.
+        return legacyPlugin
+          ? { tabId: tab.id, url: tab.url || url, title: tab.title ?? '' }
+          : { tabId: tab.id, url: tab.url || url, title: tab.title ?? '', waited: false }
       }
       let wait
       try {
@@ -3007,6 +3033,12 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       requireDomainAccess(policy, url)
       await enableTabDialogEvents(tabId, signal)
       const tab = await navigateTabAndWait(tabId, url, signal)
+      // Report the failed load as such. With Site access on, letting the
+      // domain filter see the error document would turn a network failure into
+      // a blocked-destination error and invite a settings change.
+      if (isFailedPage(tab)) {
+        throw new Error('The navigation failed: Chrome showed its error page instead of loading ' + url + '. The tab still shows that error page.')
+      }
       requireTabDomainAccess(policy, tab)
       return { tabId, url: tab.url ?? url, title: tab.title ?? '', loaded: true }
     }
@@ -3994,11 +4026,13 @@ function httpUrl(value) {
 /**
  * Wait for one tab to load a committed page, bounded by timeoutMs. A 'complete'
  * status only counts when the tab shows a committed page (isCommittedPage), so
- * a new tab's initial blank document is not reported as loaded. Resolves
+ * a new tab's initial blank document is not reported as loaded. A failed
+ * navigation also completes, showing Chrome's error document; that settles at
+ * once as { loaded: false } instead of waiting out the timeout. Resolves
  * { loaded: true, tab } with the tab as it was at completion, or
- * { loaded: false } on timeout or tab removal, so tabs.open can still return
- * whatever tab state is known. Rejects with the abort reason when signal is
- * cancelled. Every listener and the timer are removed before it settles.
+ * { loaded: false } on timeout, tab removal, or a failed load. Rejects with the
+ * abort reason when signal is cancelled. Every listener and the timer are
+ * removed before it settles.
  */
 function waitForTabLoad(tabId, timeoutMs, signal) {
   return new Promise((resolve, reject) => {
@@ -4022,7 +4056,12 @@ function waitForTabLoad(tabId, timeoutMs, signal) {
     const notLoaded = () => settle(undefined, { loaded: false })
     const onAbort = () => settle(signal.reason ?? new Error('Tab load wait cancelled'))
     const onUpdated = (updatedTabId, changeInfo, tab) => {
-      if (updatedTabId === tabId && changeInfo?.status === 'complete' && isCommittedPage(tab)) loadedAs(tab)
+      if (updatedTabId !== tabId || changeInfo?.status !== 'complete') return
+      // A failed navigation still completes, showing Chrome's error document.
+      // Settle then, or the wait would sit until the timeout on a page that
+      // already finished failing.
+      if (isFailedPage(tab)) notLoaded()
+      else if (isCommittedPage(tab)) loadedAs(tab)
     }
     const onRemoved = removedTabId => {
       if (removedTabId === tabId) notLoaded()
@@ -4033,7 +4072,8 @@ function waitForTabLoad(tabId, timeoutMs, signal) {
     signal?.addEventListener('abort', onAbort, { once: true })
     // The tab may already be complete, or gone, when this starts waiting.
     chrome.tabs.get(tabId).then(tab => {
-      if (tab?.status === 'complete' && isCommittedPage(tab)) loadedAs(tab)
+      if (isFailedPage(tab)) notLoaded()
+      else if (tab?.status === 'complete' && isCommittedPage(tab)) loadedAs(tab)
     }, notLoaded)
   })
 }
@@ -4071,9 +4111,12 @@ function navigateTabAndWait(tabId, url, signal, alreadyOpening = false, timeoutM
     const onUpdated = (updatedTabId, changeInfo, tab) => {
       if (updatedTabId !== tabId) return
       if (changeInfo.status === 'loading') sawLoading = true
+      if (changeInfo.status !== 'complete' || !(sawLoading || alreadyOpening)) return
       // A new tab can report 'complete' for its initial blank document before
-      // the requested navigation commits; that is not the requested page.
-      if (changeInfo.status === 'complete' && (sawLoading || alreadyOpening) && isCommittedPage(tab)) finish(undefined, tab)
+      // the requested navigation commits; that is not the requested page. A
+      // failed navigation is terminal though: it finishes at once showing the
+      // error document, so report the tab instead of waiting out the timeout.
+      if (isFailedPage(tab) || isCommittedPage(tab)) finish(undefined, tab)
     }
     // A closed tab will never finish loading; say so instead of waiting out
     // the timeout and reporting a misleading timeout error.
@@ -4091,9 +4134,15 @@ function navigateTabAndWait(tabId, url, signal, alreadyOpening = false, timeoutM
     }
     const navigation = alreadyOpening ? chrome.tabs.get(tabId) : chrome.tabs.update(tabId, { url })
     navigation.then(tab => {
+      if (tab?.status !== 'complete') return
+      // A completed read after the navigation was issued is the navigated page,
+      // including Chrome's error document when the navigation failed. Without
+      // this a fast-failing navigation would wait out the timeout, because the
+      // loading/complete events can arrive before tabs.update resolves.
+      if (isFailedPage(tab)) return finish(undefined, tab)
       // Same-URL updates and fast navigations may already be complete by the
       // time tabs.update resolves, before the loading/complete events are seen.
-      if (tab?.status === 'complete' && isCommittedPage(tab) && (alreadyOpening || tab.url === url)) finish(undefined, tab)
+      if (isCommittedPage(tab) && (alreadyOpening || tab.url === url)) finish(undefined, tab)
     }, error => finish(error))
   })
 }
