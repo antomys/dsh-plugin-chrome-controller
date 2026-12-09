@@ -79,7 +79,7 @@ For long typing tasks, raise `operationTimeoutMs` in the DSH plugin configuratio
 
 These changes can break existing workflows:
 
-- Update the plugin and the extension together. Pairing still succeeds between mismatched versions (both use protocol 1), but the plugin now sends `expectedOrigin` on `evaluate` steps, and an extension from before this change rejects such a step with "Sequence step N does not accept expectedOrigin".
+- Update the plugin and the extension together. Pairing still succeeds between mismatched versions (both use protocol 1), but the plugin now sends `expectedOrigin` on `evaluate` steps, and an extension from before this change rejects such a step with "Sequence step N does not accept expectedOrigin". On the other tools an older extension ignores `expectedOrigin` without an error, so the origin named in an approval prompt (sensitive network capture, `dsh_browser_capture_download`, `dsh_browser_upload`, the workbook tools) is not enforced until the extension is updated.
 - DSH Web cannot be driven through browser tools. Every tool is refused on the DSH Web tab except `dsh_browser_clipboard_read`, which, after its per-call approval, injects a fixed reader with no arguments and returns only the clipboard text.
 - Pages with non-HTTP(S) schemes cannot be scripted or debugged.
 - `dsh_browser_upload` refuses UNC paths and dotfiles.
