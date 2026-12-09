@@ -302,6 +302,30 @@ describe('verifyWorkbookContent', () => {
     assert.equal(verifyWorkbookContent({ data: Buffer.from('Access denied\nPlease sign in\n') }).fileName, 'workbook.csv')
   })
 
+  it('refuses text declared as HTML, JSON or XML unless it reads as a delimited table', () => {
+    const errorBodies = [
+      ['application/json', '"Session expired"'],
+      ['application/json; charset=utf-8', '{"error":"a"}\n{"error":"b"}\n'],
+      ['text/html', 'Access denied. Please sign in again.'],
+      ['application/xml', 'denied'],
+      ['text/xml', 'denied'],
+      ['application/problem+json', 'Unauthorized'],
+      ['application/xhtml+xml', 'Sign in'],
+    ]
+    for (const [contentType, text] of errorBodies) {
+      assert.throws(() => verifyWorkbookContent({ contentType, data: Buffer.from(text) }), error => {
+        assert.ok(error.message.startsWith(PAGE_ERROR_PREFIX), error.message)
+        assert.match(error.message, /Expected a workbook file/u)
+        assert.match(error.message, /workbook session may have expired or need a sign-in/u)
+        return true
+      }, contentType)
+    }
+    const table = Buffer.from('date,amount\n2026-11-18,42.00\n2026-11-19,7.50\n')
+    for (const contentType of ['text/html', 'application/json', 'text/xml', 'application/vnd.api+json']) {
+      assert.equal(verifyWorkbookContent({ contentType, data: table }).fileName, 'workbook.csv', contentType)
+    }
+  })
+
   it('refuses HTML, empty and JSON error bodies without claiming a save or a page to re-read', () => {
     const octet = 'application/octet-stream'
     const refusals = [

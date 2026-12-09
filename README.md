@@ -37,7 +37,7 @@ You'll need **Chrome 116 or later** and **DeepSeek Harness Web**. [DeepSeek Harn
    ```
 
    Restart DSH Web and reload its page.
-2. **Load the Chrome extension.** On the computer running Chrome, open `chrome://extensions`, turn on **Developer mode**, and use **Load unpacked** to select the repository's `extension` folder.
+2. **Load the Chrome extension.** On the computer running Chrome, open `chrome://extensions`, turn on **Developer mode**, and use **Load unpacked** to select the repository's `extension` folder. Load it from the same checkout as the plugin, and reload it whenever you update the plugin: the two must be updated together.
 3. **Copy the pairing details.** In signed-in DSH Web, open **Settings** > **Chrome browser** and copy the **DSH Web origin** and **Pairing code**. You can also open `/api/dsh-browser-extension/pairing` on the DSH Web origin.
 4. **Connect from Chrome.** Open **Settings** in the extension popup, enter the origin and code in **Connection**, and click **Save connection**. Return to the popup and click **Connect to DSH Web**. The popup shows **Connected to DSH Web** when pairing succeeds, and the connection runs in the background.
 
@@ -79,16 +79,17 @@ For long typing tasks, raise `operationTimeoutMs` in the DSH plugin configuratio
 
 These changes can break existing workflows:
 
+- Update the plugin and the extension together. Pairing still succeeds between mismatched versions (both use protocol 1), but the plugin now sends `expectedOrigin` on `evaluate` steps, and an extension from before this change rejects such a step with "Sequence step N does not accept expectedOrigin".
 - DSH Web cannot be driven through browser tools. Every tool is refused on the DSH Web tab except `dsh_browser_clipboard_read`, which, after its per-call approval, injects a fixed reader with no arguments and returns only the clipboard text.
 - Pages with non-HTTP(S) schemes cannot be scripted or debugged.
 - `dsh_browser_upload` refuses UNC paths and dotfiles.
 - The approval prompts listed above are new. Tools that ran without asking now ask on every call or once per origin.
 - `dsh_browser_download` with `action: "status"` or `"cancel"` only acts on downloads this extension started. Status reports `finalUrlVerified`, and a download whose final URL is refused is cancelled and reported as blocked.
-- `dsh_browser_workbook_file` fetches only from allowlisted HTTPS Microsoft and SharePoint WOPI hosts, refuses redirects, caps the response at 10 MB, and checks the content. Empty bodies, HTML, JSON or XML error bodies, non-workbook archives, and `text/plain` bodies that do not read as a delimited table are refused; .xlsx, .xlsm, .xls, .ods, CSV, and TSV pass.
+- `dsh_browser_workbook_file` fetches only from allowlisted HTTPS Microsoft and SharePoint WOPI hosts, refuses redirects, caps the response at 10 MB, and checks the content. Empty bodies, HTML, JSON or XML error bodies, non-workbook archives, and bodies declared as plain text, HTML, JSON, or XML (`text/plain`, `text/html`, `application/json`, `application/xml`, `text/xml`, or a `+json` / `+xml` type) that do not read as a delimited table are refused; .xlsx, .xlsm, .xls, .ods, CSV, and TSV pass.
 - `dsh_browser_tabs` with `action: "open"` always waits for the page to load. If the tab ends on a page browser tools cannot close afterwards (the DSH Web origin, a page Site access denies, or a non-HTTP(S) page), it is closed and the call is refused. On a timeout or a blank page, the error names the tab ("Tab <id> was opened, but ...") so it can be inspected or closed.
 - `dsh_browser_back` and `dsh_browser_forward` always go through the debugger, in every Site access mode, so the target history entry is checked first. An entry that is not HTTP(S), such as a New Tab page, is refused.
 - Network capture withholds records whose request or response URL is on the DSH Web origin or denied by Site access, and reports how many in `requestsWithheldByPolicy`. `data:` records are still returned in elided form, and `blob:` records are judged by their inner origin. `totalRequestCount` counts records after that withholding and before the `urlIncludes` and `resourceTypes` filters.
-- `dsh_browser_capture_download` reports a download refused by Site access or the DSH Web block as `refusedByPolicy`, with a reason saying the download was refused by Site Access or the DSH Web block.
+- `dsh_browser_capture_download` counts in `refusedByPolicy` what the click itself caused and Site access or the DSH Web block refused: a download it would have captured, a popup or tab it opened, or a page anchor or blob candidate. Other responses the page loads are not counted. The count can accompany a captured file. Only when no file was captured does the reason say the download was refused by Site Access or the DSH Web block, in place of the timeout reason; do not retry the click then.
 
 This release does not change pairing protocol v1, so existing pairings keep working. The clipboard flow is unchanged: `dsh_browser_clipboard_read` still reads through the active tab. The `dsh_browser_workbook_file` result shape is unchanged: base64 or text in the result, with nothing saved.
 
