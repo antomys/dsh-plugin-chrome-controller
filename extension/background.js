@@ -1,8 +1,8 @@
 import { CAPTURE_MIME_POLICY, matchesAccept, requireAcceptList, selectDownloadCandidate } from './download-capture.js'
-import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, normalizeDshOrigin } from './origin.js'
+import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, createDshOriginBlocker, isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isDshAuthCookieName, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, normalizeDshOrigin } from './origin.js'
 import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } from './poi.js'
 import { normalizeText, selectElementTarget, validateTargetDeclaration } from './element-target.js'
-import { SENSITIVE_QUERY_KEY, elideDataUrl, sanitizeEvaluationValue } from './evaluation-sanitize.js'
+import { SENSITIVE_EXACT_QUERY_KEY, SENSITIVE_QUERY_KEY, elideDataUrl, redactSensitiveText, sanitizeEvaluationValue } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
 
 const AUTHORIZE_PATH = '/dsh-browser-extension/authorize'
@@ -173,6 +173,14 @@ const MAX_FETCH_RETRY_TOKENS = 20
 const SENSITIVE_QUERY_KEY_PATTERN = new RegExp('(?:' + SENSITIVE_QUERY_KEY + ')', 'iu')
 const SENSITIVE_HEADER_PATTERN = new RegExp('(?:' + SENSITIVE_QUERY_KEY + '|proxy-auth)', 'iu')
 const fetchRetryTokens = new Map()
+const OWNED_DOWNLOADS_KEY = 'dshOwnedDownloadIds'
+const BLOCKED_DOWNLOADS_KEY = 'dshBlockedDownloads'
+const MAX_OWNED_DOWNLOADS = 500
+const ownedDownloadIds = new Set()
+const blockedDownloads = new Map()
+let downloadOwnershipHydrated = false
+let downloadOwnershipPromise = undefined
+let downloadOwnershipQueue = Promise.resolve()
 
 let activeSession
 let pollController
@@ -1629,7 +1637,11 @@ async function pairWithDsh(origin, pairingCode) {
   if (!isRecord(result) || result.protocol !== 1 || typeof result.sessionToken !== 'string') {
     throw new Error('DSH Web returned an invalid browser session')
   }
-  activeSession = { origin, sessionToken: result.sessionToken }
+  activeSession = {
+    origin,
+    sessionToken: result.sessionToken,
+    ...(Array.isArray(result.trustedHosts) ? { trustedHosts: result.trustedHosts } : {}),
+  }
   await chrome.storage.session.set({ [SESSION_KEY]: activeSession })
   stopReconnect()
   startKeepalive()
@@ -1999,7 +2011,7 @@ function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETT
     reload: { method: 'page.reload', required: [], allowed: [] },
     wait: { method: 'page.wait', required: ['durationMs'], allowed: ['durationMs'] },
     wait_for_element: { method: 'page.waitForElement', required: ['selector'], allowed: ['selector', 'state', 'timeoutMs', 'pollIntervalMs'] },
-    evaluate: { method: 'page.evaluate', required: ['expression'], allowed: ['expression', 'timeoutMs', 'maxChars'] },
+    evaluate: { method: 'page.evaluate', required: ['expression'], allowed: ['expression', 'timeoutMs', 'maxChars', 'expectedOrigin'] },
     snapshot: { method: 'page.snapshot', required: [], allowed: ['maxChars'] },
     get_html: { method: 'page.html', required: [], allowed: ['selector', 'maxChars'] },
     get_source: { method: 'page.source', required: [], allowed: ['maxChars'] },
@@ -2185,7 +2197,6 @@ async function ensureClipboardOffscreen() {
   })
 }
 
-/** Relay one clipboard operation to the offscreen document, gated by the Settings toggle. */
 /**
  * Read the system clipboard from the active tab. The Async Clipboard API cannot
  * run in the offscreen document (it can never be focused, so readText always
@@ -2196,8 +2207,7 @@ async function ensureClipboardOffscreen() {
 async function readClipboardFromActiveTab(policy, signal) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
   if (tab?.id === undefined) throw new Error('No active tab to read the clipboard from')
-  const read = () => readClipboardFromTab(tab.id)
-  return policy.mode === 'off' ? read() : withDomainTabAccess(tab.id, policy, signal, read)
+  return withDomainTabAccess(tab.id, policy, signal, () => readClipboardFromTab(tab.id))
 }
 
 async function readClipboardFromTab(tabId) {
@@ -2235,6 +2245,7 @@ async function readClipboardFromTab(tabId) {
   return { ok: true, text: value.text, totalChars: value.text.length, fallback: value.usedFallback }
 }
 
+/** Relay one clipboard operation to the offscreen document, gated by the Settings toggle. */
 async function requireClipboardAccess() {
   if (!(await clipboardAccessAllowed())) {
     throw new Error('Clipboard access is disabled. Enable it in the extension Settings page after acknowledging the risks.')
@@ -2546,11 +2557,15 @@ function executeBrowserOperation(method, params, signal) {
 async function executeBrowserOperationNow(method, params, signal) {
   const policy = await getDomainFilter()
   signal?.throwIfAborted()
-  if (policy.mode === 'off' || !Number.isSafeInteger(params.tabId)) {
+  if (!Number.isSafeInteger(params.tabId)) {
     return dispatchBrowserOperation(method, params, signal, policy)
   }
   return withDomainTabAccess(params.tabId, policy, signal, guardedSignal =>
-    dispatchBrowserOperation(method, params, guardedSignal, policy), method === 'tabs.close')
+    dispatchBrowserOperation(method, params, guardedSignal, policy), {
+    closesTab: method === 'tabs.close',
+    allowBlankBefore: method === 'page.navigate' || method === 'tabs.close' || method === 'tabs.activate',
+    allowBlankAfter: method === 'tabs.close' || method === 'tabs.activate',
+  })
 }
 
 async function dispatchBrowserOperation(method, params, signal, policy) {
@@ -2587,9 +2602,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       return { ok: true, completedSteps: results.length, results }
     }
     case 'page.networkCapture':
-      return captureNetwork(params, signal)
+      return captureNetwork(params, signal, policy)
     case 'page.captureDownload':
-      return captureDownload(params, signal)
+      return captureDownload(params, signal, policy)
     case 'page.captureDownloadFinish':
       return finishCaptureDownload(params)
     case 'page.consoleCapture':
@@ -2660,10 +2675,14 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       const paths = params.paths
       if (!Array.isArray(paths) || paths.length < 1 || paths.length > 10
         || paths.some(path => typeof path !== 'string' || path.length > 4_096
-          || !(/^[A-Za-z]:[\\/]/u.test(path) || /^\\\\/u.test(path) || /^\//u.test(path)))) {
-        throw new Error('paths must contain 1 to 10 absolute file paths')
+          || /^(?:\\\\|\/\/|\/\\|\\\/)/u.test(path)
+          || !(/^[A-Za-z]:[\\/]/u.test(path) || /^\//u.test(path))
+          || path.split(/[\\/]/u).some(segment => segment.startsWith('.')))) {
+        throw new Error('paths must contain 1 to 10 non-UNC, non-dotfile absolute file paths')
       }
       return withDebugger(tabId, async target => {
+        const currentTab = await chrome.tabs.get(tabId)
+        requireExpectedOrigin(params.expectedOrigin, currentTab?.url)
         const nodeId = await querySelectorNode(target, selector)
         const metadata = await callNodeFunction(target, nodeId, 'function () { return { tag: this.tagName, type: this.type, multiple: this.multiple === true } }')
         if (metadata?.tag !== 'INPUT' || metadata.type !== 'file') {
@@ -2678,42 +2697,44 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       })
     }
     case 'page.fetchFile':
-      return withUnsafeDownloads(await fetchFileWithTabSession(params))
+      return withUnsafeDownloads(await fetchFileWithTabSession(params, policy))
     case 'page.fetchFileRetry':
-      return withUnsafeDownloads(await fetchFileApprovedRetry(params))
+      return withUnsafeDownloads(await fetchFileApprovedRetry(params, policy))
     case 'downloads.start':
-      return startDownload(params)
+      return startDownload(params, policy)
     case 'downloads.status':
-      return getDownloadStatus(params.downloadId)
+      return getDownloadStatus(params.downloadId, policy)
     case 'downloads.cancel':
-      await chrome.downloads.cancel(params.downloadId)
-      return { downloadId: params.downloadId, cancelled: true }
+      return cancelOwnedDownload(params.downloadId)
     case 'tabs.list':
       return { tabs: await getTabs(policy) }
     case 'tabs.open': {
       const url = httpUrl(params.url)
       requireDomainAccess(policy, url)
       let tab = await chrome.tabs.create({ url, active: params.active !== false })
-      if (policy.mode !== 'off') {
-        tab = await navigateTabAndWait(tab.id, url, signal, true)
-        requireTabDomainAccess(policy, tab)
-      }
+      tab = await navigateTabAndWait(tab.id, url, signal, true)
+      requireTabDomainAccess(policy, tab)
       return { tabId: tab.id, url: tab.url ?? url, title: tab.title ?? '' }
     }
     case 'tabs.activate': {
       const tabId = requireTabId(params.tabId)
+      const beforeTab = await chrome.tabs.get(tabId)
+      if (!tabAllowedInList(policy, beforeTab)) requireTabDomainAccess(policy, beforeTab)
       const tab = await chrome.tabs.update(tabId, { active: true })
+      if (!tabAllowedInList(policy, tab)) requireTabDomainAccess(policy, tab)
       return { tabId, active: tab.active === true, url: tab.url ?? '' }
     }
     case 'tabs.close': {
       const tabId = requireTabId(params.tabId)
+      const tab = await chrome.tabs.get(tabId)
+      if (!tabAllowedInList(policy, tab)) requireTabDomainAccess(policy, tab)
       await enableTabDialogEvents(tabId, signal)
       await chrome.tabs.remove(tabId)
       return { tabId, closed: true }
     }
     case 'page.frames': {
       const tabId = requireTabId(params.tabId)
-      return listFrames(tabId)
+      return listFrames(tabId, policy)
     }
     case 'page.workbookStatus': {
       const tabId = requireTabId(params.tabId)
@@ -2849,6 +2870,10 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         throw new Error('sheetName must be a string')
       }
       const frame = await chrome.webNavigation.getFrame({ tabId, frameId })
+      if (params.expectedOrigin !== undefined) {
+        const currentTab = await chrome.tabs.get(tabId)
+        requireExpectedOrigin(params.expectedOrigin, currentTab?.url)
+      }
       if (frameId === 0 && isGoogleSheetsUrl(frame?.url)) {
         throw new Error('Google Sheets supports workbook status and navigation. Workbook range reads are currently available only for Excel Online.')
       }
@@ -2901,68 +2926,22 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     case 'page.workbookFile': {
       const tabId = requireTabId(params.tabId)
       const frameId = requireFrameId(params.frameId)
-      // The WOPI token is read inside the app frame but only ever handled in this service
-      // worker; the extension's host permissions allow the fetch without CORS. The result
-      // returned to DSH contains used-range text or file bytes.
-      const wopi = await runInFrame(tabId, frameId, frameWopiContextPayload, [])
-      if (!isRecord(wopi)) throw new Error('The frame returned no result')
-      if (typeof wopi.error === 'string') throw new Error(PAGE_ERROR_PREFIX + wopi.error)
-      if (typeof wopi.wopisrc !== 'string' || typeof wopi.token !== 'string') {
-        throw new Error('The frame has no WOPI context')
-      }
-      // Prefer the ExcelRest used-range text (small, directly readable); fall back to the
-      // raw file bytes via WOPI /contents. Token variants: Bearer header, then query param.
-      const baseHeaders = { 'X-Requested-With': 'XMLHttpRequest' }
-      if (typeof wopi.usid === 'string' && wopi.usid !== '') baseHeaders['X-UserSessionId'] = wopi.usid
-      const attempts = []
-      if (typeof wopi.restUrl === 'string' && wopi.restUrl !== '') {
-        const base = wopi.restUrl.replace(/\/+$/, '')
-        const sheetPath = "Sheets('" + String(wopi.sheetName ?? 'Sheet1').replace(/'/g, '') + "')"
-        attempts.push({ kind: 'text', url: base + '/' + sheetPath + '/UsedRange/Text', headers: { ...baseHeaders, Authorization: 'Bearer ' + wopi.token } })
-        attempts.push({ kind: 'text', url: base + '/' + sheetPath + '/UsedRange/Text?access_token=' + encodeURIComponent(wopi.token), headers: baseHeaders })
-      }
-      attempts.push({ kind: 'file', url: wopi.wopisrc + '/contents', headers: { ...baseHeaders, Authorization: 'Bearer ' + wopi.token } })
-      attempts.push({ kind: 'file', url: wopi.wopisrc + '/contents?access_token=' + encodeURIComponent(wopi.token), headers: baseHeaders })
-      let lastStatus = 0
-      for (const attempt of attempts) {
-        const controller = new AbortController()
-        const timer = setTimeout(() => controller.abort(new Error('request timed out')), 8_000)
-        let response
-        try {
-          response = await fetch(attempt.url, {
-            headers: attempt.headers,
-            cache: 'no-store',
-            credentials: 'include',
-            signal: controller.signal,
-          })
-        } catch {
-          response = undefined
-        } finally {
-          clearTimeout(timer)
-        }
-        if (response === undefined) continue
-        lastStatus = response.status
-        if (!response.ok) continue
-        if (attempt.kind === 'text') {
-          return { tabId, frameId, kind: 'text', text: await response.text() }
-        }
-        const buffer = await response.arrayBuffer()
-        const bytes = new Uint8Array(buffer)
-        let binary = ''
-        for (let i = 0; i < bytes.length; i += 0x8000) {
-          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000))
-        }
-        return { tabId, frameId, kind: 'file', bytes: bytes.length, base64: btoa(binary) }
-      }
-      throw new Error('WOPI/ExcelRest request failed with status ' + String(lastStatus))
+      return fetchWorkbookFile(tabId, frameId, policy, signal, params.expectedOrigin)
     }
     case 'page.navigate': {
       const tabId = requireTabId(params.tabId)
       const url = httpUrl(params.url)
       requireDomainAccess(policy, url)
-      await enableTabDialogEvents(tabId, signal)
+      const currentTab = await chrome.tabs.get(tabId)
+      const wasBlank = isBlankTabUrl(currentTab?.url)
+      if (!wasBlank) {
+        await enableTabDialogEvents(tabId, signal)
+      }
       const tab = await navigateTabAndWait(tabId, url, signal)
       requireTabDomainAccess(policy, tab)
+      if (wasBlank) {
+        await enableTabDialogEvents(tabId, signal)
+      }
       return { tabId, url: tab.url ?? url, title: tab.title ?? '', loaded: true }
     }
     case 'page.back':
@@ -3374,10 +3353,25 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         : DEFAULT_EVALUATION_RESULT_CHARS
       if (params.frameId !== undefined) {
         const frameId = requireFrameId(params.frameId)
+        if (params.expectedOrigin !== undefined) {
+          const effectiveUrl = await resolveEffectiveFrameUrl(tabId, frameId)
+          requireExpectedOrigin(params.expectedOrigin, effectiveUrl)
+        }
         const payload = await evaluateInFrame(tabId, frameId, params.expression, maxChars)
         return { tabId, frameId, ...payload }
       }
       return withDebugger(tabId, async target => {
+        const currentTab = await chrome.tabs.get(tabId)
+        requireExpectedOrigin(params.expectedOrigin, currentTab?.url)
+        if (params.expectedOrigin !== undefined) {
+          const originCheck = await debuggerCommand(target, 'Runtime.evaluate', {
+            expression: 'location.origin',
+            returnByValue: true,
+          })
+          if (typeof originCheck?.result?.value === 'string') {
+            requireExpectedOrigin(params.expectedOrigin, originCheck.result.value)
+          }
+        }
         const response = await debuggerCommand(target, 'Runtime.evaluate', {
           expression: params.expression,
           returnByValue: true,
@@ -3867,14 +3861,227 @@ async function screenshotIsolatedWorld(target) {
   return world.executionContextId
 }
 
-async function getDomainFilter() {
-  await ensureTrustedLocalStorage()
-  const stored = (await chrome.storage.local.get(DOMAIN_FILTER_KEY))[DOMAIN_FILTER_KEY]
-  return compileDomainFilter(stored)
+const ALLOWED_WOPI_HOST_SUFFIXES = [
+  'officeapps.live.com',
+  'sharepoint.com',
+  'sharepoint-df.com',
+  'office.com',
+  'live.com',
+  'onedrive.com',
+]
+
+function validateWopiEndpointUrl(value, policy) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error('The WOPI endpoint URL is invalid')
+  }
+  let url
+  try {
+    url = new URL(value)
+  } catch {
+    throw new Error('The WOPI endpoint URL is invalid')
+  }
+  if (url.protocol !== 'https:' || url.hash !== '' || url.username !== '' || url.password !== '') {
+    throw new Error('The WOPI endpoint URL must be a clean HTTPS URL without fragments or credentials')
+  }
+  const hostname = url.hostname.toLowerCase()
+  if (!ALLOWED_WOPI_HOST_SUFFIXES.some(suffix => hostname === suffix || hostname.endsWith('.' + suffix))) {
+    throw new Error('The WOPI endpoint host is not an allowlisted Microsoft/SharePoint host')
+  }
+  requireDomainAccess(policy, url.href)
+  return url.href
 }
 
-function requireDomainAccess(policy, url) {
-  if (!policy.allows(url)) throw domainFilterError(policy)
+async function readResponseBytesCapped(response, maxBytes, signal) {
+  signal?.throwIfAborted?.()
+  const declared = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new Error('The workbook file is larger than the ' + String(maxBytes) + '-byte limit')
+  }
+  if (typeof response.body?.getReader === 'function') {
+    const reader = response.body.getReader()
+    const onAbort = () => { void reader.cancel().catch(() => {}) }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const chunks = []
+    let total = 0
+    try {
+      while (true) {
+        signal?.throwIfAborted?.()
+        const { done, value } = await reader.read()
+        signal?.throwIfAborted?.()
+        if (done) break
+        total += value.byteLength
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new Error('The workbook file is larger than the ' + String(maxBytes) + '-byte limit')
+        }
+        chunks.push(value)
+      }
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
+      reader.releaseLock?.()
+    }
+    const bytes = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    return bytes
+  }
+  const blob = await response.blob()
+  if (blob.size > maxBytes) {
+    throw new Error('The workbook file is larger than the ' + String(maxBytes) + '-byte limit')
+  }
+  return new Uint8Array(await blob.arrayBuffer())
+}
+
+async function fetchWorkbookFile(tabId, frameId, policy, signal, expectedOrigin = undefined) {
+  if (expectedOrigin !== undefined) {
+    const currentTab = await chrome.tabs.get(tabId)
+    requireExpectedOrigin(expectedOrigin, currentTab?.url)
+  }
+  const frame = await chrome.webNavigation?.getFrame?.({ tabId, frameId })
+  if (!isExcelAppFrameUrl(frame?.url)) {
+    throw new Error('The requested frame is not an Excel Online workbook frame')
+  }
+  requireDomainAccess(policy, frame.url)
+  signal?.throwIfAborted()
+  const wopi = await runInFrame(tabId, frameId, frameWopiContextPayload, [])
+  if (!isRecord(wopi)) throw new Error('The frame returned no result')
+  if (typeof wopi.error === 'string') throw new Error(PAGE_ERROR_PREFIX + wopi.error)
+  if (typeof wopi.wopisrc !== 'string' || typeof wopi.token !== 'string') {
+    throw new Error('The frame has no WOPI context')
+  }
+  const safeWopiSrc = validateWopiEndpointUrl(wopi.wopisrc, policy).replace(/\/+$/u, '')
+  const baseHeaders = { 'X-Requested-With': 'XMLHttpRequest' }
+  if (typeof wopi.usid === 'string' && wopi.usid !== '') baseHeaders['X-UserSessionId'] = wopi.usid
+  const attempts = []
+  if (typeof wopi.restUrl === 'string' && wopi.restUrl !== '') {
+    const safeRestBase = validateWopiEndpointUrl(wopi.restUrl, policy).replace(/\/+$/u, '')
+    const safeSheet = encodeURIComponent(String(wopi.sheetName ?? 'Sheet1').replace(/'/gu, ''))
+    const sheetPath = "Sheets('" + safeSheet + "')"
+    attempts.push({
+      kind: 'text',
+      url: validateWopiEndpointUrl(safeRestBase + '/' + sheetPath + '/UsedRange/Text', policy),
+      headers: { ...baseHeaders, Authorization: 'Bearer ' + wopi.token },
+    })
+    attempts.push({
+      kind: 'text',
+      url: validateWopiEndpointUrl(safeRestBase + '/' + sheetPath + '/UsedRange/Text?access_token=' + encodeURIComponent(wopi.token), policy),
+      headers: baseHeaders,
+    })
+  }
+  attempts.push({
+    kind: 'file',
+    url: validateWopiEndpointUrl(safeWopiSrc + '/contents', policy),
+    headers: { ...baseHeaders, Authorization: 'Bearer ' + wopi.token },
+  })
+  attempts.push({
+    kind: 'file',
+    url: validateWopiEndpointUrl(safeWopiSrc + '/contents?access_token=' + encodeURIComponent(wopi.token), policy),
+    headers: baseHeaders,
+  })
+  let lastStatus = 0
+  for (const attempt of attempts) {
+    signal?.throwIfAborted()
+    const controller = new AbortController()
+    const onAbort = () => controller.abort(signal.reason)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => controller.abort(new Error('request timed out')), 8_000)
+    try {
+      let response
+      try {
+        response = await fetch(attempt.url, {
+          headers: attempt.headers,
+          cache: 'no-store',
+          credentials: 'include',
+          redirect: 'manual',
+          signal: controller.signal,
+        })
+      } catch (error) {
+        if (controller.signal.aborted) throw error
+        response = undefined
+      }
+      if (response === undefined) continue
+      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+        throw new Error('WOPI/ExcelRest request was redirected, which is refused')
+      }
+      lastStatus = response.status
+      if (!response.ok) continue
+      const bytes = await readResponseBytesCapped(response, MAX_FETCH_FILE_BYTES, controller.signal)
+      if (attempt.kind === 'text') {
+        return { tabId, frameId, kind: 'text', text: new TextDecoder().decode(bytes) }
+      }
+      let binary = ''
+      for (let index = 0; index < bytes.length; index += 0x8000) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(index, index + 0x8000))
+      }
+      return {
+        tabId,
+        frameId,
+        kind: 'file',
+        contentType: response.headers.get('content-type') ?? '',
+        bytes: bytes.length,
+        base64: btoa(binary),
+      }
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+  }
+  throw new Error('WOPI/ExcelRest request failed with status ' + String(lastStatus))
+}
+
+function requireExpectedOrigin(expectedOrigin, actualUrl) {
+  if (expectedOrigin === undefined) return
+  let actualOrigin = ''
+  try { actualOrigin = new URL(actualUrl).origin } catch {}
+  if (actualOrigin !== expectedOrigin) {
+    throw new Error('The tab or frame origin changed after approval. Re-run the action after verifying the page.')
+  }
+}
+
+async function resolveEffectiveFrameUrl(tabId, frameId) {
+  let currentId = frameId
+  const seen = new Set()
+  while (Number.isInteger(currentId) && currentId !== 0 && !seen.has(currentId)) {
+    seen.add(currentId)
+    const frame = await chrome.webNavigation?.getFrame?.({ tabId, frameId: currentId })
+    if (!frame) return undefined
+    if (!isBlankFrameUrl(frame.url)) return frame.url
+    currentId = frame.parentFrameId
+  }
+  return (await chrome.tabs.get(tabId))?.url
+}
+
+async function getDomainFilter() {
+  await ensureTrustedLocalStorage()
+  const stored = await chrome.storage.local.get([DOMAIN_FILTER_KEY, CONNECTION_SETTINGS_KEY])
+  const compiled = compileDomainFilter(stored[DOMAIN_FILTER_KEY])
+  const dshOrigin = activeSession?.origin
+    ?? normalizeDshOrigin(stored[CONNECTION_SETTINGS_KEY]?.origin)
+    ?? DEFAULT_DSH_ORIGIN
+  const trustedHosts = activeSession?.trustedHosts ?? []
+  const isDshOrigin = createDshOriginBlocker(dshOrigin, trustedHosts)
+  return {
+    mode: compiled.mode,
+    isDshOrigin,
+    allows(url, options) {
+      return isAllowedExtensionUrl({ mode: compiled.mode, allows: compiled.allows, isDshOrigin }, url, options)
+    },
+  }
+}
+
+function requireDomainAccess(policy, url, options) {
+  const allowBlob = options?.allowBlob === true
+  const schemeOk = allowBlob ? isHttpOrBlobHttpUrl(url) : isHttpOrHttpsUrl(url)
+  if (!schemeOk) {
+    throw new Error('Only HTTP and HTTPS pages can be accessed by browser tools.')
+  }
+  if (policy?.isDshOrigin?.(url) === true) {
+    throw new Error('Blocked access to the DSH Web origin. DSH Web cannot be controlled through browser tools.')
+  }
+  if (policy?.mode !== 'off' && !policy.allows(url, options)) throw domainFilterError(policy)
 }
 
 function domainFilterError(policy) {
@@ -3882,28 +4089,49 @@ function domainFilterError(policy) {
 }
 
 function tabDomainAllows(policy, tab) {
-  return policy.allows(tab.url) && (!tab.pendingUrl || policy.allows(tab.pendingUrl))
+  return isAllowedExtensionUrl(policy, tab?.url) && (!tab?.pendingUrl || isAllowedExtensionUrl(policy, tab.pendingUrl))
+}
+
+function tabAllowedInList(policy, tab) {
+  if (isBlankTabUrl(tab?.url)) {
+    return !tab?.pendingUrl || isBlankTabUrl(tab.pendingUrl) || isAllowedExtensionUrl(policy, tab.pendingUrl)
+  }
+  return tabDomainAllows(policy, tab)
 }
 
 function requireTabDomainAccess(policy, tab) {
-  if (!tabDomainAllows(policy, tab)) throw domainFilterError(policy)
+  requireDomainAccess(policy, tab?.url)
+  if (tab?.pendingUrl) requireDomainAccess(policy, tab.pendingUrl)
 }
 
-async function withDomainTabAccess(tabId, policy, signal, operation, closesTab = false) {
+async function withDomainTabAccess(tabId, policy, signal, operation, options = {}) {
+  const opts = typeof options === 'boolean' ? { closesTab: options } : options
   const controller = new AbortController()
   const guardedSignal = signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal])
   const onNavigation = ({ tabId: changedTabId, frameId, url, documentLifecycle }) => {
     if (changedTabId !== tabId || frameId !== 0 || (documentLifecycle && documentLifecycle !== 'active')) return
-    if (!policy.allows(url)) controller.abort(domainFilterError(policy))
+    if (policy?.isDshOrigin?.(url) === true) {
+      controller.abort(new Error('Blocked access to the DSH Web origin. DSH Web cannot be controlled through browser tools.'))
+      return
+    }
+    if (!isAllowedExtensionUrl(policy, url)) controller.abort(domainFilterError(policy))
   }
   const { onCommitted, onHistoryStateUpdated, onReferenceFragmentUpdated } = chrome.webNavigation
   const navigationEvents = [onCommitted, onHistoryStateUpdated, onReferenceFragmentUpdated]
   for (const event of navigationEvents) event.addListener(onNavigation)
   try {
-    requireTabDomainAccess(policy, await chrome.tabs.get(tabId))
+    const beforeTab = await chrome.tabs.get(tabId)
+    if (!(opts.allowBlankBefore && isBlankTabUrl(beforeTab?.url) && (!beforeTab?.pendingUrl || isBlankTabUrl(beforeTab.pendingUrl)))) {
+      requireTabDomainAccess(policy, beforeTab)
+    }
     guardedSignal.throwIfAborted()
     const result = await operation(guardedSignal)
-    if (!closesTab) requireTabDomainAccess(policy, await chrome.tabs.get(tabId))
+    if (!opts.closesTab) {
+      const afterTab = await chrome.tabs.get(tabId)
+      if (!(opts.allowBlankAfter && isBlankTabUrl(afterTab?.url) && (!afterTab?.pendingUrl || isBlankTabUrl(afterTab.pendingUrl)))) {
+        requireTabDomainAccess(policy, afterTab)
+      }
+    }
     guardedSignal.throwIfAborted()
     return result
   } catch (error) {
@@ -3917,7 +4145,7 @@ async function withDomainTabAccess(tabId, policy, signal, operation, closesTab =
 async function getTabs(policy) {
   const tabs = await chrome.tabs.query({})
   return tabs
-    .filter(tab => Number.isInteger(tab.id) && tabDomainAllows(policy, tab))
+    .filter(tab => Number.isInteger(tab.id) && tabAllowedInList(policy, tab))
     .map(tab => ({
       tabId: tab.id,
       windowId: tab.windowId,
@@ -4026,14 +4254,12 @@ function historyTabAndWait(tabId, action, signal, policy) {
       return
     }
     let operation
-    const guardedHistory = action !== 'reload' && policy.mode !== 'off'
+    const guardedHistory = action !== 'reload'
     try {
       if (guardedHistory) {
         navigationMethod = 'cdp-history'
         operation = navigateHistoryViaDebugger(tabId, action, policy, signal).then(() => { navigationObserved = true })
-      } else operation = action === 'back' ? chrome.tabs.goBack(tabId)
-        : action === 'forward' ? chrome.tabs.goForward(tabId)
-          : chrome.tabs.reload(tabId)
+      } else operation = chrome.tabs.reload(tabId)
     } catch (error) {
       finish(error)
       return
@@ -4089,11 +4315,13 @@ async function navigateHistoryViaDebugger(tabId, action, policy = { mode: 'off' 
 
 async function enableTabDialogEvents(tabId, signal) {
   if (!activeDebuggerTargets.has(tabId)) {
+    const policy = await getDomainFilter()
     const tab = await chrome.tabs.get(tabId)
     signal?.throwIfAborted()
     // Keep Chrome's ordinary navigation and form behavior available on tabs
-    // where Chrome refuses a debugger attachment.
-    if (/^https?:\/\//u.test(tab.url ?? '')) await withDebugger(tabId, () => {}).catch(() => {})
+    // where Chrome refuses a debugger attachment, while never attaching to
+    // non-HTTP(S), DSH Web, or blocked tabs.
+    if (tabDomainAllows(policy, tab)) await withDebugger(tabId, () => {}).catch(() => {})
   }
   signal?.throwIfAborted()
 }
@@ -4102,6 +4330,10 @@ async function withDebugger(tabIdValue, operation) {
   const tabId = requireTabId(tabIdValue)
   const signal = activeTabOperations.get(tabId)?.signal
   signal?.throwIfAborted()
+  const policy = await getDomainFilter()
+  const tab = await chrome.tabs.get(tabId)
+  signal?.throwIfAborted()
+  requireTabDomainAccess(policy, tab)
   const traceId = dragTraceByTab.get(tabId)
   const existing = activeDebuggerTargets.get(tabId)
   if (existing !== undefined) {
@@ -4333,7 +4565,8 @@ async function settleWorkbookNavigation(tabId, frameId, expectedSheetName, parse
 }
 
 /** List every frame of a tab, including cross-origin frames, via an all-frames script probe. */
-async function listFrames(tabId) {
+async function listFrames(tabId, policy) {
+  const activePolicy = policy ?? await getDomainFilter()
   const results = await chrome.scripting.executeScript({
     target: { tabId, allFrames: true },
     world: 'ISOLATED',
@@ -4345,20 +4578,50 @@ async function listFrames(tabId) {
       isMainFrame: window === window.parent,
     }),
   })
-  const frames = results.map(result => ({
+  const rawFrames = results.map(result => ({
     frameId: result.frameId,
     isMainFrame: result.result?.isMainFrame === true,
     url: typeof result.result?.url === 'string' ? result.result.url : '',
     origin: typeof result.result?.origin === 'string' ? result.result.origin : '',
     title: typeof result.result?.title === 'string' ? result.result.title : '',
   }))
+  const frames = []
+  for (const frame of rawFrames) {
+    if (isBlankFrameUrl(frame.url)) {
+      const effectiveUrl = await resolveEffectiveFrameUrl(tabId, frame.frameId)
+      if (!isAllowedExtensionUrl(activePolicy, effectiveUrl)) continue
+      let effectiveOrigin = ''
+      try { effectiveOrigin = new URL(effectiveUrl).origin } catch {}
+      frames.push({
+        ...frame,
+        ...(effectiveOrigin !== '' ? { effectiveOrigin } : {}),
+        origin: /^https?:\/\//iu.test(frame.origin) ? frame.origin : effectiveOrigin,
+      })
+      continue
+    }
+    if (isAllowedExtensionUrl(activePolicy, frame.url)) frames.push(frame)
+  }
   return { tabId, frames }
 }
 
 /** Run one self-contained function inside a single frame, including cross-origin frames. */
 async function runInFrame(tabId, frameId, func, args, world = 'ISOLATED') {
+  const policy = await getDomainFilter()
+  let target = { tabId, frameIds: [frameId] }
+  if (frameId !== 0) {
+    const frame = await chrome.webNavigation?.getFrame?.({ tabId, frameId })
+    if (isBlankFrameUrl(frame?.url)) {
+      const effectiveUrl = await resolveEffectiveFrameUrl(tabId, frameId)
+      requireDomainAccess(policy, effectiveUrl)
+    } else {
+      requireDomainAccess(policy, frame?.url)
+    }
+    if (typeof frame?.documentId === 'string' && frame.documentId !== '') {
+      target = { tabId, documentIds: [frame.documentId] }
+    }
+  }
   const results = await chrome.scripting.executeScript({
-    target: { tabId, frameIds: [frameId] },
+    target,
     world,
     func,
     args,
@@ -8040,7 +8303,8 @@ async function evaluateInFrame(tabId, frameId, expression, maxChars = DEFAULT_EV
   return { type: typeof value, ...sanitizeEvaluationValue(value, { maxChars }) }
 }
 
-async function captureNetwork(params, signal) {
+async function captureNetwork(params, signal, policy) {
+  const activePolicy = policy ?? await getDomainFilter()
   const tabId = requireTabId(params.tabId)
   signal?.throwIfAborted()
   const durationMs = params.durationMs ?? 3_000
@@ -8097,8 +8361,77 @@ async function captureNetwork(params, signal) {
     }, settings.sequenceDelayMs)
   }
 
+  const requestedOrigin = typeof params.expectedOrigin === 'string' && params.expectedOrigin !== ''
+    ? params.expectedOrigin
+    : undefined
+  if (requestedOrigin !== undefined) {
+    try { new URL(requestedOrigin) } catch {
+      throw new Error('expectedOrigin must be a valid HTTP or HTTPS origin')
+    }
+  }
+  const urlOriginOf = value => {
+    if (typeof value !== 'string') return ''
+    try { return new URL(value).origin } catch { return '' }
+  }
+  const cookieDomainMatchesHost = (cookieDomain, targetHost) => {
+    const cleanDomain = String(cookieDomain ?? '').replace(/^\./u, '').toLowerCase()
+    const cleanTarget = String(targetHost ?? '').toLowerCase()
+    if (cleanDomain === '' || cleanTarget === '') return false
+    if (cleanDomain === cleanTarget) return true
+    if (cleanTarget.startsWith('[') || /^\d+(?:\.\d+){3}$/u.test(cleanTarget)) return false
+    return cleanTarget.endsWith('.' + cleanDomain)
+  }
+
   return withDebugger(tabId, async target => {
+    const currentTab = await chrome.tabs.get(tabId)
+    if (requestedOrigin !== undefined) {
+      requireExpectedOrigin(requestedOrigin, currentTab?.url)
+    }
+    const sensitiveRequested = includeSensitiveData || includeResponseBodies
+    const expectedOrigin = requestedOrigin ?? (sensitiveRequested ? urlOriginOf(currentTab?.url) : undefined)
+    if (sensitiveRequested && !expectedOrigin) {
+      throw new Error('expectedOrigin is required for sensitive network capture')
+    }
+    let expectedUrl
+    if (expectedOrigin !== undefined && expectedOrigin !== '') {
+      try { expectedUrl = new URL(expectedOrigin) } catch {
+        throw new Error('expectedOrigin must be a valid HTTP or HTTPS origin')
+      }
+    }
+    const allowSensitiveFor = value => expectedOrigin !== undefined && expectedOrigin !== '' && urlOriginOf(value) === expectedOrigin
+    const extraInfoHeadersCrossOrigin = headers => {
+      if (expectedUrl === undefined || !isRecord(headers)) return false
+      for (const [name, rawValue] of Object.entries(headers)) {
+        const lower = name.toLowerCase()
+        if (lower !== ':authority' && lower !== 'host') continue
+        const hostHeader = String(rawValue ?? '').trim()
+        if (hostHeader === '') continue
+        try {
+          const parsed = new URL(expectedUrl.protocol + '//' + hostHeader)
+          const expectedPort = expectedUrl.port || (expectedUrl.protocol === 'http:' ? '80' : '443')
+          const headerPort = parsed.port || (expectedUrl.protocol === 'http:' ? '80' : '443')
+          if (parsed.hostname.toLowerCase() !== expectedUrl.hostname.toLowerCase() || headerPort !== expectedPort) {
+            return true
+          }
+        } catch {
+          return true
+        }
+      }
+      return false
+    }
     const requests = new Map()
+    const withheldOrigins = new Set()
+    const noteWithheldOrigin = value => {
+      const origin = urlOriginOf(value)
+      if (origin !== '' && isAllowedExtensionUrl(activePolicy, origin)) withheldOrigins.add(origin)
+    }
+    const noteHopUrl = (request, rawUrl) => {
+      if (sensitiveRequested && !allowSensitiveFor(rawUrl)) {
+        request._hasCrossOriginHop = true
+        request._sensitiveWithheld = true
+        noteWithheldOrigin(rawUrl)
+      }
+    }
     let truncated = false
     let requestBodiesIncluded = 0
     let requestBodiesLimited = false
@@ -8111,42 +8444,51 @@ async function captureNetwork(params, signal) {
             truncated = true
             return
           }
-          request = { redirects: [], finished: false }
+          request = { redirects: [], finished: false, _hasCrossOriginHop: false }
           requests.set(eventParams.requestId, request)
         }
         if (eventParams.redirectResponse) {
+          const redirUrl = eventParams.redirectResponse.url
+          noteHopUrl(request, redirUrl)
+          const redirSensitive = includeSensitiveData && !request._hasCrossOriginHop && allowSensitiveFor(redirUrl)
           request.redirects.push({
-            url: redactNetworkUrl(eventParams.redirectResponse.url, includeSensitiveData),
+            url: redactNetworkUrl(redirUrl, redirSensitive),
             status: eventParams.redirectResponse.status,
           })
         }
-        request.url = redactNetworkUrl(eventParams.request.url, includeSensitiveData)
+        request._rawUrl = eventParams.request.url
+        noteHopUrl(request, request._rawUrl)
+        request.url = redactNetworkUrl(eventParams.request.url, false)
         request.method = String(eventParams.request.method ?? '')
         request.resourceType = String(eventParams.type ?? '')
         request.initiatorType = String(eventParams.initiator?.type ?? '')
         request.startedAt = Number.isFinite(eventParams.wallTime)
           ? new Date(eventParams.wallTime * 1_000).toISOString()
           : undefined
-        request.requestHeaders = redactNetworkHeaders(eventParams.request.headers, includeSensitiveData, request.url)
+        request._rawRequestHeaders = eventParams.request.headers
         request.hasPostData = eventParams.request.hasPostData === true
-        if (includeSensitiveData && typeof eventParams.request.postData === 'string') {
-          if (requestBodiesIncluded < MAX_NETWORK_RESPONSE_BODIES) {
-            request.requestBody = eventParams.request.postData.slice(0, maxRequestBodyChars)
-            request.requestBodyTruncated = eventParams.request.postData.length > maxRequestBodyChars
-            requestBodiesIncluded++
-          } else {
-            requestBodiesLimited = true
-          }
+        if (typeof eventParams.request.postData === 'string') {
+          request._rawPostData = eventParams.request.postData
         }
       } else if (method === 'Network.requestWillBeSentExtraInfo') {
         const request = requests.get(eventParams.requestId)
-        if (request) request.requestHeaders = redactNetworkHeaders(eventParams.headers, includeSensitiveData, request.url)
+        if (request) {
+          if (sensitiveRequested && extraInfoHeadersCrossOrigin(eventParams.headers)) {
+            request._hasCrossOriginHop = true
+            request._sensitiveWithheld = true
+          }
+          request._rawRequestExtraHeaders = eventParams.headers
+        }
       } else if (method === 'Network.responseReceived') {
         const request = requests.get(eventParams.requestId)
         if (!request) return
         const response = eventParams.response ?? {}
+        const rawRespUrl = response.url ?? request._rawUrl
+        request._rawResponseUrl = rawRespUrl
+        noteHopUrl(request, rawRespUrl)
+        request._rawResponseHeaders = response.headers
         request.response = {
-          url: redactNetworkUrl(response.url, includeSensitiveData),
+          url: redactNetworkUrl(response.url, false),
           status: response.status,
           statusText: String(response.statusText ?? ''),
           mimeType: String(response.mimeType ?? ''),
@@ -8154,20 +8496,14 @@ async function captureNetwork(params, signal) {
           timing: isRecord(response.timing) ? response.timing : undefined,
           fromCache: response.fromDiskCache === true || response.fromPrefetchCache === true,
           fromServiceWorker: response.fromServiceWorker === true,
-          headers: redactNetworkHeaders(response.headers, includeSensitiveData, response.url),
-        }
-        if (request.pendingResponseExtraHeaders !== undefined) {
-          request.response.extraHeaders = request.pendingResponseExtraHeaders
-          delete request.pendingResponseExtraHeaders
+          headers: {},
         }
       } else if (method === 'Network.responseReceivedExtraInfo') {
         const request = requests.get(eventParams.requestId)
         if (request) {
-          const extraHeaders = redactNetworkHeaders(eventParams.headers, includeSensitiveData, request.response?.url ?? request.url)
-          if (request.response) request.response.extraHeaders = extraHeaders
-          else request.pendingResponseExtraHeaders = extraHeaders
-          if (request.response && eventParams.blockedCookies?.length) {
-            request.response.blockedCookieCount = eventParams.blockedCookies.length
+          request._rawResponseExtraHeaders = eventParams.headers
+          if (eventParams.blockedCookies?.length) {
+            request._blockedCookieCount = eventParams.blockedCookies.length
           }
         }
       } else if (method === 'Network.loadingFinished') {
@@ -8203,23 +8539,90 @@ async function captureNetwork(params, signal) {
       }
       if (durationMs > 0) await delay(durationMs, signal ?? new AbortController().signal)
 
-      const bodyRecords = includeResponseBodies
-        ? [...requests.entries()].filter(([, item]) => item.finished
-          && item.encodedDataLength <= MAX_NETWORK_RESPONSE_BODY_BYTES
-          && isTextNetworkMime(item.response?.mimeType))
-          .slice(0, MAX_NETWORK_RESPONSE_BODIES)
+      // Finalize sensitive-data decisions after all CDP events have arrived so
+      // out-of-order ExtraInfo events from a cross-origin redirect hop can never
+      // be evaluated against another hop's approved origin.
+      for (const request of requests.values()) {
+        const targetReqUrl = request._rawUrl ?? request.url
+        const targetRespUrl = request._rawResponseUrl ?? targetReqUrl
+        const chainSensitive = includeSensitiveData
+          && !request._hasCrossOriginHop
+          && allowSensitiveFor(targetReqUrl)
+          && allowSensitiveFor(targetRespUrl)
+        if (includeSensitiveData && !chainSensitive) {
+          request._sensitiveWithheld = true
+          if (!allowSensitiveFor(targetReqUrl)) noteWithheldOrigin(targetReqUrl)
+          if (!allowSensitiveFor(targetRespUrl)) noteWithheldOrigin(targetRespUrl)
+        }
+        request.url = redactNetworkUrl(targetReqUrl, chainSensitive)
+        request.requestHeaders = redactNetworkHeaders(
+          request._rawRequestExtraHeaders ?? request._rawRequestHeaders,
+          chainSensitive,
+          targetReqUrl,
+          activePolicy.isDshOrigin,
+        )
+        if (request.response) {
+          request.response.url = redactNetworkUrl(targetRespUrl, chainSensitive)
+          request.response.headers = redactNetworkHeaders(
+            request._rawResponseHeaders,
+            chainSensitive,
+            targetRespUrl,
+            activePolicy.isDshOrigin,
+          )
+          if (request._rawResponseExtraHeaders !== undefined) {
+            request.response.extraHeaders = redactNetworkHeaders(
+              request._rawResponseExtraHeaders,
+              chainSensitive,
+              targetRespUrl,
+              activePolicy.isDshOrigin,
+            )
+          }
+          if (request._blockedCookieCount > 0) {
+            request.response.blockedCookieCount = request._blockedCookieCount
+          }
+        }
+        if (chainSensitive && typeof request._rawPostData === 'string') {
+          if (requestBodiesIncluded < MAX_NETWORK_RESPONSE_BODIES) {
+            request.requestBody = request._rawPostData.slice(0, maxRequestBodyChars)
+            request.requestBodyTruncated = request._rawPostData.length > maxRequestBodyChars
+            requestBodiesIncluded++
+          } else {
+            requestBodiesLimited = true
+          }
+        }
+      }
+
+      let withheldResponseBodyCount = 0
+      const eligibleBodyEntries = includeResponseBodies
+        ? [...requests.entries()].filter(([, item]) => {
+            if (!item.finished || !isTextNetworkMime(item.response?.mimeType)) return false
+            const targetUrl = item._rawResponseUrl ?? item._rawUrl ?? item.response?.url ?? item.url
+            if (item._hasCrossOriginHop || !allowSensitiveFor(targetUrl)) {
+              withheldResponseBodyCount++
+              noteWithheldOrigin(targetUrl)
+              return false
+            }
+            return true
+          })
         : []
-      const eligibleResponseBodyCount = includeResponseBodies
-        ? [...requests.values()].filter(item => item.finished
-          && isTextNetworkMime(item.response?.mimeType)).length
-        : 0
-      const largeResponseBodiesSkipped = includeResponseBodies
-        ? [...requests.values()].filter(item => item.finished
-          && item.encodedDataLength > MAX_NETWORK_RESPONSE_BODY_BYTES
-          && isTextNetworkMime(item.response?.mimeType)).length
-        : 0
+      const bodyRecords = eligibleBodyEntries
+        .filter(([, item]) => item.encodedDataLength <= MAX_NETWORK_RESPONSE_BODY_BYTES)
+        .slice(0, MAX_NETWORK_RESPONSE_BODIES)
+      const eligibleResponseBodyCount = eligibleBodyEntries.length
+      const largeResponseBodiesSkipped = eligibleBodyEntries
+        .filter(([, item]) => item.encodedDataLength > MAX_NETWORK_RESPONSE_BODY_BYTES)
+        .length
       if (includeSensitiveData) {
-        const eligibleRequestBodyRecords = [...requests.entries()].filter(([, item]) => item.hasPostData && item.requestBody === undefined)
+        const eligibleRequestBodyRecords = [...requests.entries()].filter(([, item]) => {
+          if (!item.hasPostData || item.requestBody !== undefined) return false
+          const targetUrl = item._rawUrl ?? item.url
+          if (item._hasCrossOriginHop || !allowSensitiveFor(targetUrl)) {
+            item._sensitiveWithheld = true
+            noteWithheldOrigin(targetUrl)
+            return false
+          }
+          return true
+        })
         const remainingRequestBodySlots = Math.max(0, MAX_NETWORK_RESPONSE_BODIES - requestBodiesIncluded)
         if (eligibleRequestBodyRecords.length > remainingRequestBodySlots) requestBodiesLimited = true
         const requestBodyRecords = eligibleRequestBodyRecords.slice(0, remainingRequestBodySlots)
@@ -8240,7 +8643,8 @@ async function captureNetwork(params, signal) {
         signal?.throwIfAborted()
         try {
           const body = await debuggerCommand(target, 'Network.getResponseBody', { requestId })
-          const text = body.base64Encoded === true ? decodeBase64Utf8(body.body) : String(body.body ?? '')
+          const rawText = body.base64Encoded === true ? decodeBase64Utf8(body.body) : String(body.body ?? '')
+          const text = includeSensitiveData ? rawText : redactSensitiveText(rawText)
           request.responseBody = text.slice(0, maxBodyChars)
           request.responseBodyTruncated = text.length > maxBodyChars
         } catch {
@@ -8251,12 +8655,35 @@ async function captureNetwork(params, signal) {
       let cookies
       let cookieCount
       if (includeSensitiveData) {
-        const cookieUrls = [...new Set([...requests.values()].map(item => item.url)
-          .filter(url => typeof url === 'string' && /^https?:/i.test(url)))].slice(0, 50)
+        const cookieUrls = [...new Set([...requests.values()]
+          .filter(item => !item._hasCrossOriginHop)
+          .map(item => item._rawUrl ?? item.url)
+          .filter(url => isAllowedExtensionUrl(activePolicy, url) && allowSensitiveFor(url)))].slice(0, 50)
         if (cookieUrls.length > 0) {
           try {
             const cookieResult = await debuggerCommand(target, 'Network.getCookies', { urls: cookieUrls })
-            const allCookies = Array.isArray(cookieResult.cookies) ? cookieResult.cookies : []
+            const rawCookies = Array.isArray(cookieResult.cookies) ? cookieResult.cookies : []
+            const allCookies = rawCookies.filter(cookie => {
+              if (isDshAuthCookieName(cookie?.name)) return false
+              const host = String(cookie?.domain ?? '').replace(/^\./u, '').toLowerCase()
+              if (host === '') return false
+              const path = typeof cookie?.path === 'string' && cookie.path.startsWith('/') ? cookie.path : '/'
+              const hostToken = host.includes(':') && !host.startsWith('[') ? '[' + host + ']' : host
+              if (Number.isInteger(cookie?.sourcePort) && cookie.sourcePort > 0) {
+                const scheme = cookie.sourceScheme === 'Secure' ? 'https://' : 'http://'
+                if (activePolicy.isDshOrigin?.(scheme + hostToken + ':' + String(cookie.sourcePort) + path) === true) {
+                  return false
+                }
+              }
+              if (expectedUrl !== undefined && !cookieDomainMatchesHost(host, expectedUrl.hostname)) {
+                return false
+              }
+              if (expectedUrl !== undefined && expectedUrl.port !== '') {
+                return isAllowedExtensionUrl(activePolicy, expectedUrl.protocol + '//' + hostToken + ':' + expectedUrl.port + path)
+              }
+              return isAllowedExtensionUrl(activePolicy, 'https://' + hostToken + path)
+                || isAllowedExtensionUrl(activePolicy, 'http://' + hostToken + path)
+            })
             cookieCount = allCookies.length
             cookies = allCookies.slice(0, MAX_NETWORK_COOKIES).map(cookie => ({
               name: cookie.name,
@@ -8281,7 +8708,17 @@ async function captureNetwork(params, signal) {
         }
       }
 
-      const capturedRequests = [...requests.values()].map(({ finished, ...request }) => request)
+      const allowedRawRequests = [...requests.values()].filter(request =>
+        isAllowedExtensionUrl(activePolicy, request._rawUrl ?? request.url)
+        && (!(request._rawResponseUrl ?? request.response?.url)
+          || isAllowedExtensionUrl(activePolicy, request._rawResponseUrl ?? request.response.url)))
+      const withheldRequestCount = allowedRawRequests.filter(request => request._sensitiveWithheld === true).length
+      const capturedRequests = allowedRawRequests.map(({
+        finished, _rawUrl, _rawResponseUrl, _sensitiveWithheld, _hasCrossOriginHop,
+        _rawRequestHeaders, _rawRequestExtraHeaders, _rawResponseHeaders,
+        _rawResponseExtraHeaders, _rawPostData, _blockedCookieCount,
+        ...request
+      }) => request)
       const filtered = filterNetworkRequests(capturedRequests, {
         urlIncludes: params.urlIncludes,
         resourceTypes: params.resourceTypes,
@@ -8291,10 +8728,19 @@ async function captureNetwork(params, signal) {
         tabId,
         capturedMs: Date.now() - captureStartedAt,
         sensitiveDataIncluded: includeSensitiveData,
+        ...(expectedOrigin !== undefined && (includeSensitiveData || includeResponseBodies)
+          ? { sensitiveDataScope: expectedOrigin } : {}),
         requestCount: filtered.requests.length,
         totalRequestCount: capturedRequests.length,
         truncated,
         requests: filtered.requests,
+      }
+      if (withheldRequestCount > 0 || withheldResponseBodyCount > 0) {
+        result.sensitiveDataWithheld = {
+          requests: withheldRequestCount,
+          responseBodies: withheldResponseBodyCount,
+          origins: [...withheldOrigins],
+        }
       }
       if (filtered.filteredOut > 0) result.requestsFilteredOut = filtered.filteredOut
       if (cookies !== undefined) {
@@ -8770,13 +9216,31 @@ async function resumeChromeDownload(id) {
   try { await chrome.downloads.resume(id) } catch {}
 }
 
-/** Close one tab the captured click opened. */
-async function closeCaptureDownloadTab(tabId) {
+/** Close one tab the captured click opened, after re-verifying it is not DSH or Site-Access-blocked. */
+async function closeCaptureDownloadTab(tabId, policy = undefined) {
+  if (policy !== undefined) {
+    let tab
+    try {
+      tab = await chrome.tabs.get(tabId)
+    } catch {
+      return
+    }
+    for (const candidate of [tab?.url, tab?.pendingUrl]) {
+      if (typeof candidate !== 'string' || candidate === '') continue
+      if (policy.isDshOrigin?.(candidate) === true) return
+      const isBlank = candidate === 'about:blank' || candidate === 'chrome://newtab' || candidate === 'chrome://newtab/'
+      if (!isBlank && !isAllowedExtensionUrl(policy, candidate, { allowBlob: true })) return
+    }
+  }
   try { await chrome.tabs.remove(tabId) } catch {}
 }
 
 /** Record one capture candidate, keeping the bounded list. */
 function recordCaptureDownloadCandidate(state, candidate) {
+  if (typeof candidate?.url === 'string' && candidate.url !== ''
+    && state.policy !== undefined && !isAllowedExtensionUrl(state.policy, candidate.url, { allowBlob: true })) {
+    return
+  }
   // One budget for every captured file, so a page that keeps building blobs
   // cannot pin an unbounded amount of memory in the service worker.
   const bytes = Number.isSafeInteger(candidate?.bytes) && candidate.bytes > 0 ? candidate.bytes : 0
@@ -8795,11 +9259,12 @@ function recordCaptureDownloadCandidate(state, candidate) {
  * click confirms are remembered so their URL can be read and the tab closed;
  * network responses with a file type are kept for a body read when they finish.
  */
-function createCaptureDownloadState({ tabId, accept }) {
+function createCaptureDownloadState({ tabId, accept, policy = undefined }) {
   const state = {
     captureId: crypto.randomUUID(),
     tabId,
     accept,
+    policy,
     candidates: [],
     navigated: false,
     spyInstalled: false,
@@ -8868,11 +9333,16 @@ function createCaptureDownloadState({ tabId, accept }) {
         if (!captureOwnsTab(state, candidate)) return
         confirmCaptureTab(state, updatedTabId, capturePopupUrl(candidate))
       }
-      if (!state.openedTabs.has(updatedTabId) || state.openedTabs.get(updatedTabId) !== undefined) return
+      if (!state.openedTabs.has(updatedTabId)) return
       const url = captureCandidateUrl(changeInfo?.url)
         ?? captureCandidateUrl(tab?.url)
         ?? captureCandidateUrl(tab?.pendingUrl)
       if (url === undefined) return
+      if (state.policy !== undefined && !isAllowedExtensionUrl(state.policy, url, { allowBlob: true })) {
+        state.openedTabs.delete(updatedTabId)
+        return
+      }
+      if (state.openedTabs.get(updatedTabId) !== undefined) return
       state.openedTabs.set(updatedTabId, { url })
       recordCaptureDownloadCandidate(state, {
         source: 'url',
@@ -8983,6 +9453,10 @@ function confirmCaptureDownloads(state) {
 /** Track a tab confirmed as this click's popup, so its URL is read and it is closed. */
 function confirmCaptureTab(state, tabId, popupUrl) {
   state.unconfirmedTabs.delete(tabId)
+  if (popupUrl !== undefined && state.policy !== undefined
+    && !isAllowedExtensionUrl(state.policy, popupUrl, { allowBlob: true })) {
+    return
+  }
   if (!state.openedTabs.has(tabId)) state.openedTabs.set(tabId, undefined)
   // A popup whose document is itself the file is downloaded at its own URL:
   // the window-open claim that confirmed the tab also covers that download.
@@ -9001,6 +9475,15 @@ function confirmCaptureTab(state, tabId, popupUrl) {
  */
 function claimCaptureDownload(state, item) {
   const url = captureCandidateUrl(item.finalUrl || item.url)
+  if (url === undefined) return
+  if (state.policy !== undefined) {
+    for (const candidate of [item.url, item.finalUrl]) {
+      if (typeof candidate === 'string' && candidate !== ''
+        && !isAllowedExtensionUrl(state.policy, candidate, { allowBlob: true })) {
+        return
+      }
+    }
+  }
   const contentType = typeof item.mime === 'string' ? item.mime : ''
   const suggestedFileName = captureSuggestedFileName(item.filename)
   // Chrome names a blob: download from the anchor's download attribute and a
@@ -9119,7 +9602,7 @@ async function disarmCaptureDownloadSources(state) {
   chrome.tabs.onCreated?.removeListener(state.onTabCreated)
   chrome.tabs.onUpdated?.removeListener(state.onTabUpdated)
   chrome.debugger.onEvent.removeListener(state.onDebuggerEvent)
-  for (const openedTabId of [...state.openedTabs.keys()]) await closeCaptureDownloadTab(openedTabId)
+  for (const openedTabId of [...state.openedTabs.keys()]) await closeCaptureDownloadTab(openedTabId, state.policy)
   if (state.spyInstalled) {
     // Only the main world can restore the page's URL.createObjectURL and
     // anchor click wrappers; an isolated-world assignment would leave them in place.
@@ -9499,6 +9982,10 @@ async function collectCaptureDownloadTabs(state) {
     }
     const url = captureCandidateUrl(tab?.pendingUrl) ?? captureCandidateUrl(tab?.url)
     if (url === undefined) continue
+    if (state.policy !== undefined && !isAllowedExtensionUrl(state.policy, url, { allowBlob: true })) {
+      state.openedTabs.delete(openedTabId)
+      continue
+    }
     state.openedTabs.set(openedTabId, { url })
     recordCaptureDownloadCandidate(state, {
       source: 'url',
@@ -9508,7 +9995,7 @@ async function collectCaptureDownloadTabs(state) {
       observedAt: Date.now(),
     })
     // The URL has been read; the tab the click opened is no longer needed.
-    await closeCaptureDownloadTab(openedTabId)
+    await closeCaptureDownloadTab(openedTabId, state.policy)
   }
 }
 
@@ -9566,7 +10053,7 @@ function capturedDownloadResult(state, choice) {
  * navigates during the capture is reported with navigated: true and a second
  * call is the expected retry.
  */
-async function captureDownload(params, signal) {
+async function captureDownload(params, signal, policy = undefined) {
   const tabId = requireTabId(params.tabId)
   const mode = requireClickTarget(params)
   const timeoutMs = params.timeoutMs ?? DEFAULT_CAPTURE_DOWNLOAD_TIMEOUT_MS
@@ -9574,13 +10061,17 @@ async function captureDownload(params, signal) {
     throw new Error('timeoutMs must be an integer between 1 and ' + String(MAX_CAPTURE_DOWNLOAD_TIMEOUT_MS))
   }
   const accept = requireCaptureAccept(params.accept)
+  const activePolicy = policy ?? await getDomainFilter()
   signal?.throwIfAborted()
-  await chrome.tabs.get(tabId)
+  const initialTab = await chrome.tabs.get(tabId)
+  requireExpectedOrigin(params.expectedOrigin, initialTab?.url)
   return withDebugger(tabId, async target => {
+    const currentTab = await chrome.tabs.get(tabId)
+    requireExpectedOrigin(params.expectedOrigin, currentTab?.url)
     // Resolve the target before arming: the pointer must land while the capture
     // is already listening, and resolving can scroll the page.
     const clickPoint = await resolveClickPoint(params, mode, target)
-    const state = createCaptureDownloadState({ tabId, accept })
+    const state = createCaptureDownloadState({ tabId, accept, policy: activePolicy })
     let result
     let settled = false
     let unwinding = false
@@ -9665,7 +10156,10 @@ function redactNetworkUrl(value, includeSensitiveData = false) {
     url.username = ''
     url.password = ''
     for (const key of [...url.searchParams.keys()]) {
-      if (SENSITIVE_QUERY_KEY_PATTERN.test(key)) url.searchParams.set(key, '[REDACTED]')
+      if (SENSITIVE_QUERY_KEY_PATTERN.test(key)
+        || (typeof SENSITIVE_EXACT_QUERY_KEY !== 'undefined' && SENSITIVE_EXACT_QUERY_KEY.test(key))) {
+        url.searchParams.set(key, '[REDACTED]')
+      }
     }
     if (url.hash) url.hash = '#[REDACTED]'
     return url.href.slice(0, 2_048)
@@ -9674,15 +10168,46 @@ function redactNetworkUrl(value, includeSensitiveData = false) {
   }
 }
 
-function redactNetworkHeaders(headers, includeSensitiveData = false, baseUrl = undefined) {
+function redactNetworkLocation(value, baseUrl) {
+  const text = String(value)
+  if (/^data:/iu.test(text)) return redactNetworkUrl(text)
+  try {
+    const resolved = new URL(text, baseUrl)
+    if (baseUrl !== undefined && !/^[a-z][a-z0-9+.-]*:/iu.test(text)) {
+      const safe = new URL(redactNetworkUrl(resolved.href))
+      return (safe.pathname || '/') + safe.search + safe.hash
+    }
+    return redactNetworkUrl(resolved.href)
+  } catch {
+    return text.slice(0, 1_000)
+  }
+}
+
+function redactNetworkHeaders(headers, includeSensitiveData = false, baseUrl = undefined, isDshOrigin = undefined) {
   if (!isRecord(headers)) return {}
   return Object.fromEntries(Object.entries(headers).slice(0, 100).map(([name, value]) => {
     const normalizedName = String(name).toLowerCase()
     const text = String(value)
     let safeValue
     if (/^data:/iu.test(text)) safeValue = redactNetworkUrl(text)
-    else if (includeSensitiveData) safeValue = text.slice(0, 1_000)
+    else if ((normalizedName === 'cookie' || normalizedName === 'set-cookie') && baseUrl !== undefined && isDshOrigin?.(baseUrl) === true) {
+      safeValue = '[REDACTED]'
+    } else if (includeSensitiveData && normalizedName === 'cookie') {
+      safeValue = text.split(';').map(part => {
+        const at = part.indexOf('=')
+        if (at === -1) return part
+        const cookieName = part.slice(0, at)
+        return /^dsh-auth-/iu.test(cookieName.trim()) ? cookieName + '=[REDACTED]' : part
+      }).join(';').slice(0, 1_000)
+    } else if (includeSensitiveData && normalizedName === 'set-cookie') {
+      safeValue = text.split(/\r?\n/u).map(line => {
+        const firstPart = line.split(';', 1)[0] ?? ''
+        const at = firstPart.indexOf('=')
+        return at !== -1 && /^dsh-auth-/iu.test(firstPart.slice(0, at).trim()) ? '[REDACTED]' : line
+      }).join('\n').slice(0, 1_000)
+    } else if (includeSensitiveData) safeValue = text.slice(0, 1_000)
     else if (normalizedName === ':path') safeValue = redactNetworkPath(value, baseUrl)
+    else if (normalizedName === 'location') safeValue = redactNetworkLocation(text, baseUrl)
     else if (SENSITIVE_HEADER_PATTERN.test(normalizedName)) {
       safeValue = '[REDACTED]'
     } else safeValue = text.slice(0, 1_000)
@@ -10169,10 +10694,11 @@ function extractPage(params) {
  * approval and carries a one-time token bound to this tab and URL, which
  * page.fetchFileRetry requires.
  */
-async function fetchFileWithTabSession(params) {
+async function fetchFileWithTabSession(params, policy) {
   const tabId = requireTabId(params.tabId)
   const frameId = params.frameId === undefined ? 0 : requireFrameId(params.frameId)
   const url = fileSourceUrl(params.url)
+  if (policy !== undefined) requireDomainAccess(policy, url, { allowBlob: true })
   const payload = await runInFrame(tabId, frameId, fetchFileAsBase64, [url, MAX_FETCH_FILE_BYTES, 'page'])
   if (!isRecord(payload)) throw new Error('The tab returned no download result')
   if (payload.blockedByCors === true) {
@@ -10181,6 +10707,9 @@ async function fetchFileWithTabSession(params) {
     return { tabId, frameId, needsApproval: 'cors-retry', url, retryToken: issueFetchRetryToken(tabId, url) }
   }
   if (typeof payload.error === 'string') throw new Error(PAGE_ERROR_PREFIX + payload.error)
+  if (policy !== undefined && typeof payload.finalUrl === 'string') {
+    requireDomainAccess(policy, payload.finalUrl, { allowBlob: true })
+  }
   return { tabId, frameId, ...payload }
 }
 
@@ -10190,9 +10719,10 @@ async function fetchFileWithTabSession(params) {
  * whatever happens. Redirects are not followed: a redirect returns its target
  * with a fresh token, so DSH can ask the user about that hop too.
  */
-async function fetchFileApprovedRetry(params) {
+async function fetchFileApprovedRetry(params, policy) {
   const tabId = requireTabId(params.tabId)
   const url = downloadUrl(params.url)
+  if (policy !== undefined) requireDomainAccess(policy, url)
   consumeFetchRetryToken(params.retryToken, tabId, url)
   const redirects = []
   const requested = new URL(url).href
@@ -10224,9 +10754,13 @@ async function fetchFileApprovedRetry(params) {
     } catch (error) {
       throw new Error('The server redirected the download to an unsupported URL: ' + String(error?.message ?? error))
     }
+    if (policy !== undefined) requireDomainAccess(policy, location)
     return { tabId, needsApproval: 'redirect', url, status: hop.statusCode, location, retryToken: issueFetchRetryToken(tabId, location) }
   }
   if (typeof payload.error === 'string') throw new Error(PAGE_ERROR_PREFIX + payload.error)
+  if (policy !== undefined && typeof payload.finalUrl === 'string') {
+    requireDomainAccess(policy, payload.finalUrl)
+  }
   return { tabId, frameId: 0, ...payload }
 }
 
@@ -10344,8 +10878,140 @@ async function fetchFileAsBase64(url, maxBytes, via, redirect = 'follow') {
   }
 }
 
-async function startDownload(params) {
+function loadDownloadOwnership() {
+  if (downloadOwnershipPromise === undefined) {
+    downloadOwnershipPromise = (async () => {
+      try {
+        const stored = await chrome.storage?.session?.get?.([OWNED_DOWNLOADS_KEY, BLOCKED_DOWNLOADS_KEY])
+        const savedOwned = stored?.[OWNED_DOWNLOADS_KEY]
+        if (Array.isArray(savedOwned)) {
+          for (const id of savedOwned) {
+            if (Number.isSafeInteger(id) && id >= 0) ownedDownloadIds.add(id)
+          }
+        }
+        const savedBlocked = stored?.[BLOCKED_DOWNLOADS_KEY]
+        if (isRecord(savedBlocked)) {
+          for (const [key, entry] of Object.entries(savedBlocked)) {
+            const id = Number(key)
+            if (Number.isSafeInteger(id) && id >= 0 && isRecord(entry) && typeof entry.reason === 'string') {
+              blockedDownloads.set(id, { reason: entry.reason, cleanupFailed: entry.cleanupFailed === true })
+            }
+          }
+        }
+      } catch {
+        // Minimal storage mocks may omit session storage; fall back to in-memory tracking.
+      } finally {
+        downloadOwnershipHydrated = true
+      }
+    })()
+  }
+  return downloadOwnershipPromise
+}
+
+function persistDownloadOwnership() {
+  downloadOwnershipQueue = downloadOwnershipQueue.then(async () => {
+    await loadDownloadOwnership()
+    try {
+      await chrome.storage?.session?.set?.({
+        [OWNED_DOWNLOADS_KEY]: [...ownedDownloadIds],
+        [BLOCKED_DOWNLOADS_KEY]: Object.fromEntries(blockedDownloads),
+      })
+    } catch {
+      // Best-effort persistence across service worker suspension.
+    }
+  })
+  return downloadOwnershipQueue
+}
+
+async function recordOwnedDownloadId(downloadId) {
+  await loadDownloadOwnership()
+  if (ownedDownloadIds.size >= MAX_OWNED_DOWNLOADS) {
+    ownedDownloadIds.delete(ownedDownloadIds.values().next().value)
+  }
+  ownedDownloadIds.add(downloadId)
+  blockedDownloads.delete(downloadId)
+  await persistDownloadOwnership()
+}
+
+function formatBlockedDownloadError(blocked) {
+  const cleanupNote = blocked.cleanupFailed
+    ? ' The redirected file had already completed and could not be removed from Downloads.'
+    : ''
+  return new Error(blocked.reason + cleanupNote)
+}
+
+async function enforceOwnedDownloadPolicy(item, policy = undefined) {
+  if (!isRecord(item) || !Number.isSafeInteger(item.id)) return undefined
+  const activePolicy = policy ?? await getDomainFilter()
+  const candidates = [item.finalUrl, item.url].filter(value => typeof value === 'string' && value !== '')
+  for (const targetUrl of candidates) {
+    if (isAllowedExtensionUrl(activePolicy, targetUrl)) continue
+    let reason = 'Download redirected to a disallowed URL.'
+    try {
+      requireDomainAccess(activePolicy, targetUrl)
+    } catch (error) {
+      reason = error instanceof Error ? error.message : String(error)
+    }
+    let cleanupFailed = false
+    try {
+      await chrome.downloads.cancel(item.id)
+    } catch {
+      // Cancel fails when Chrome already finished writing the file.
+    }
+    let finalState = item.state
+    if (finalState !== 'complete') {
+      try {
+        const [latest] = await chrome.downloads.search({ id: item.id })
+        if (latest?.state === 'complete') finalState = 'complete'
+      } catch {}
+    }
+    if (finalState === 'complete') {
+      try {
+        await chrome.downloads.removeFile(item.id)
+      } catch {
+        cleanupFailed = true
+      }
+    }
+    try {
+      await chrome.downloads.erase({ id: item.id })
+    } catch {}
+    await loadDownloadOwnership()
+    ownedDownloadIds.delete(item.id)
+    if (blockedDownloads.size >= MAX_OWNED_DOWNLOADS) {
+      blockedDownloads.delete(blockedDownloads.keys().next().value)
+    }
+    const blocked = { reason, cleanupFailed }
+    blockedDownloads.set(item.id, blocked)
+    await persistDownloadOwnership()
+    return blocked
+  }
+  return undefined
+}
+
+async function handleOwnedDownloadChanged(delta) {
+  if (!isRecord(delta) || !Number.isSafeInteger(delta.id)) return
+  await loadDownloadOwnership()
+  if (!ownedDownloadIds.has(delta.id)) return
+  const changedUrl = delta.finalUrl?.current ?? delta.url?.current
+  const completed = delta.state?.current === 'complete'
+  if (changedUrl === undefined && !completed) return
+  let item = {
+    id: delta.id,
+    url: delta.url?.current,
+    finalUrl: delta.finalUrl?.current,
+    state: delta.state?.current,
+  }
+  try {
+    const [found] = await chrome.downloads.search({ id: delta.id })
+    if (found !== undefined) item = { ...found, ...item, finalUrl: delta.finalUrl?.current ?? found.finalUrl, url: delta.url?.current ?? found.url }
+  } catch {}
+  await enforceOwnedDownloadPolicy(item)
+}
+
+async function startDownload(params, policy) {
+  const activePolicy = policy ?? await getDomainFilter()
   const url = httpUrl(params.url)
+  requireDomainAccess(activePolicy, url)
   const parsedUrl = new URL(url)
   if (parsedUrl.username || parsedUrl.password) throw new Error('Download URLs cannot contain embedded credentials')
   const options = { url, saveAs: params.saveAs !== false }
@@ -10358,23 +11024,50 @@ async function startDownload(params) {
     options.filename = params.filename
   }
   const downloadId = await chrome.downloads.download(options)
-  return getDownloadStatus(downloadId)
+  await recordOwnedDownloadId(downloadId)
+  return getDownloadStatus(downloadId, activePolicy)
 }
 
-async function getDownloadStatus(downloadId) {
+async function cancelOwnedDownload(downloadId) {
   if (!Number.isSafeInteger(downloadId) || downloadId < 0) throw new Error('downloadId must be a non-negative integer')
+  await loadDownloadOwnership()
+  const blocked = blockedDownloads.get(downloadId)
+  if (blocked !== undefined) throw formatBlockedDownloadError(blocked)
+  if (!ownedDownloadIds.has(downloadId)) {
+    throw new Error('Only downloads started by this browser session can be inspected or cancelled.')
+  }
+  await chrome.downloads.cancel(downloadId)
+  return { downloadId, cancelled: true }
+}
+
+async function getDownloadStatus(downloadId, policy) {
+  if (!Number.isSafeInteger(downloadId) || downloadId < 0) throw new Error('downloadId must be a non-negative integer')
+  await loadDownloadOwnership()
+  const priorBlocked = blockedDownloads.get(downloadId)
+  if (priorBlocked !== undefined) throw formatBlockedDownloadError(priorBlocked)
+  if (!ownedDownloadIds.has(downloadId)) {
+    throw new Error('Only downloads started by this browser session can be inspected or cancelled.')
+  }
   const matches = await chrome.downloads.search({ id: downloadId })
   const item = matches[0]
   if (!item) throw new Error('No Chrome download matches that id')
+  const activePolicy = policy ?? await getDomainFilter()
+  const blocked = await enforceOwnedDownloadPolicy(item, activePolicy)
+  if (blocked !== undefined) throw formatBlockedDownloadError(blocked)
+  const finalUrlVerified = typeof item.finalUrl === 'string' && item.finalUrl !== ''
+  if (item.state === 'complete' && !finalUrlVerified && (typeof item.url !== 'string' || item.url === '')) {
+    throw new Error('Could not verify the download final URL against browser access policy.')
+  }
   let filename = String(item.filename ?? '').split(/[\\/]/u).pop() ?? ''
   try { filename = decodeURIComponent(filename) } catch {}
   let origin = ''
-  try { origin = new URL(item.url).origin } catch {}
+  try { origin = new URL(item.finalUrl || item.url).origin } catch {}
   return {
     downloadId: item.id,
     state: item.state,
     filename,
     origin,
+    finalUrlVerified,
     bytesReceived: item.bytesReceived,
     totalBytes: item.totalBytes,
     paused: item.paused === true,
@@ -10501,12 +11194,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true
   }
   if (message?.type === 'status') {
+    if (sender?.id !== chrome.runtime.id || sender.tab !== undefined) return false
     void restoreSession().then(() => {
       sendResponse({ connected: activeSession !== undefined, origin: activeSession?.origin })
     })
     return true
   }
   if (message?.type === 'disconnect') {
+    if (sender?.id !== chrome.runtime.id || sender.tab !== undefined) return false
     stopReconnect()
     void disconnect().then(() => sendResponse({ ok: true }), error => sendResponse({
       ok: false,
@@ -10515,6 +11210,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true
   }
   if (message?.type === 'pairAuto') {
+    if (sender?.id !== chrome.runtime.id || sender.tab !== undefined) return false
     void (async () => {
       try {
         await restoreSession()
@@ -10573,6 +11269,21 @@ chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, documentLifecycl
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading' || changeInfo.url !== undefined) overlayTabs.delete(tabId)
 })
+chrome.downloads?.onChanged?.addListener(delta => {
+  void handleOwnedDownloadChanged(delta).catch(() => {})
+})
+chrome.downloads?.onDeterminingFilename?.addListener((item, suggest) => {
+  if (!isRecord(item) || !Number.isSafeInteger(item.id)) return
+  if (downloadOwnershipHydrated && !ownedDownloadIds.has(item.id)) return
+  void (async () => {
+    await loadDownloadOwnership()
+    if (ownedDownloadIds.has(item.id)) await enforceOwnedDownloadPolicy(item)
+  })().catch(() => {}).finally(() => {
+    try { suggest?.() } catch {}
+  })
+  return true
+})
 
+void loadDownloadOwnership()
 void restoreSession()
 

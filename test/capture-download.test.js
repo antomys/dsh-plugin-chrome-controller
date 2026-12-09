@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { apply } from '../lib/index.js'
-import { PAIRING_KEY, call, fakePluginContext, pairAndAnswer } from './helpers/plugin-harness.js'
+import { call, fakePluginContext, pairAndAnswer, pairSession } from './helpers/plugin-harness.js'
 
 const TOOL = 'dsh_browser_capture_download'
 
@@ -75,11 +75,15 @@ describe('dsh_browser_capture_download', () => {
       /Invalid browser argument: timeoutMs/u)
   })
 
+  const shopTabs = { tabs: [{ tabId: 7, url: 'https://shop.test/page' }] }
+  const answerWithTab = (reply) => pairAndAnswer(context, command =>
+    command.method === 'tabs.list' ? shopTabs : reply(command))
+
   it('clicks the target and saves the bytes the extension captured', async () => {
-    context = fakePluginContext({ root })
+    context = fakePluginContext({ root, approvals: ['allowed-once'] })
     await apply(context)
     const pdf = Buffer.from('%PDF-1.7 captured invoice')
-    const answer = await pairAndAnswer(context, () => ({
+    const answer = await answerWithTab(() => ({
       captured: true,
       source: 'bytes',
       via: 'download',
@@ -98,6 +102,7 @@ describe('dsh_browser_capture_download', () => {
       timeoutMs: 5_000,
       accept: ['application/pdf'],
     }, exec())
+    await answer()
     const command = await answer()
     assert.equal(command.method, 'page.captureDownload')
     assert.deepEqual(command.params, {
@@ -105,6 +110,7 @@ describe('dsh_browser_capture_download', () => {
       timeoutMs: 5_000,
       text: 'Télécharger la facture',
       accept: ['application/pdf'],
+      expectedOrigin: 'https://shop.test',
     })
     const result = await pending
     assert.equal(result.saved, true)
@@ -124,10 +130,10 @@ describe('dsh_browser_capture_download', () => {
   })
 
   it('uses the download name the extension suggests when the caller gave none', async () => {
-    context = fakePluginContext({ root })
+    context = fakePluginContext({ root, approvals: ['allowed-once'] })
     await apply(context)
     const zip = Buffer.from('PK\x03\x04 stored zip of invoices')
-    const answer = await pairAndAnswer(context, () => ({
+    const answer = await answerWithTab(() => ({
       captured: true,
       source: 'bytes',
       via: 'window-open',
@@ -141,6 +147,7 @@ describe('dsh_browser_capture_download', () => {
     }))
     const pending = tool().execute({ tabId: 7, text: 'Télécharger', timeoutMs: 5_000, accept: ['application/zip'] }, exec())
     await answer()
+    await answer()
     const result = await pending
     assert.equal(result.saved, true)
     assert.equal(result.relativePath, '.tmp/downloads/Laposte_Factures_140926_300926.zip')
@@ -149,10 +156,10 @@ describe('dsh_browser_capture_download', () => {
   })
 
   it('prefers an explicit filename over the suggested download name', async () => {
-    context = fakePluginContext({ root })
+    context = fakePluginContext({ root, approvals: ['allowed-once'] })
     await apply(context)
     const pdf = Buffer.from('%PDF-1.7 explicit')
-    const answer = await pairAndAnswer(context, () => ({
+    const answer = await answerWithTab(() => ({
       captured: true,
       source: 'bytes',
       via: 'download',
@@ -166,14 +173,15 @@ describe('dsh_browser_capture_download', () => {
     }))
     const pending = tool().execute({ tabId: 7, text: 'Télécharger', filename: 'mine.pdf', timeoutMs: 5_000 }, exec())
     await answer()
+    await answer()
     assert.equal((await pending).relativePath, '.tmp/downloads/mine.pdf')
   })
 
   it('fetches a URL the click exposed through the tab, and saves it without exposing the URL', async () => {
-    context = fakePluginContext({ root })
+    context = fakePluginContext({ root, approvals: ['allowed-once'] })
     await apply(context)
     const pdf = Buffer.from('%PDF-1.4 opened document')
-    const answer = await pairAndAnswer(context, command => {
+    const answer = await answerWithTab(command => {
       if (command.method === 'page.captureDownload') {
         return {
           captured: true,
@@ -198,9 +206,10 @@ describe('dsh_browser_capture_download', () => {
       }
     })
     const pending = tool().execute({ tabId: 7, selector: 'a[href*="invoice"]' }, exec())
+    await answer()
     const commands = [await answer(), await answer()]
     assert.deepEqual(commands.map(command => [command.method, command.params]), [
-      ['page.captureDownload', { tabId: 7, timeoutMs: 10_000, selector: 'a[href*="invoice"]' }],
+      ['page.captureDownload', { tabId: 7, timeoutMs: 10_000, selector: 'a[href*="invoice"]', expectedOrigin: 'https://shop.test' }],
       ['page.fetchFile', { tabId: 7, url: 'https://docs.test/getDoc?orderId=42&token=abc' }],
     ])
     const result = await pending
@@ -217,15 +226,16 @@ describe('dsh_browser_capture_download', () => {
   })
 
   it('reports a capture timeout without writing anything', async () => {
-    context = fakePluginContext({ root })
+    context = fakePluginContext({ root, approvals: ['allowed-once'] })
     await apply(context)
-    const answer = await pairAndAnswer(context, () => ({
+    const answer = await answerWithTab(() => ({
       captured: false,
       reason: 'no file within 10000 ms',
       navigated: true,
       clicked: true,
     }))
     const pending = tool().execute({ tabId: 7, xpath: '//button[contains(., "Télécharger")]' }, exec())
+    await answer()
     await answer()
     assert.deepEqual(await pending, {
       saved: false,
@@ -237,10 +247,10 @@ describe('dsh_browser_capture_download', () => {
   })
 
   it('keeps the approval rules for a credentialed cross-origin retry', async () => {
-    context = fakePluginContext({ root, approvals: ['allowed-once'] })
+    context = fakePluginContext({ root, approvals: ['allowed-once', 'allowed-once'] })
     await apply(context)
     const pdf = Buffer.from('%PDF-1.4 s3 invoice')
-    const answer = await pairAndAnswer(context, command => {
+    const answer = await answerWithTab(command => {
       if (command.method === 'page.captureDownload') {
         return {
           captured: true,
@@ -265,22 +275,23 @@ describe('dsh_browser_capture_download', () => {
       }
     })
     const pending = tool().execute({ tabId: 7, selector: '#download' }, exec())
+    await answer()
     const commands = [await answer(), await answer(), await answer()]
     assert.deepEqual(commands.map(command => command.method), ['page.captureDownload', 'page.fetchFile', 'page.fetchFileRetry'])
     const result = await pending
     assert.equal(result.saved, true)
     assert.equal(result.sourceOrigin, 'https://shop.test')
-    assert.equal(context.services.approval.asked.length, 1)
-    assert.match(context.services.approval.asked[0].reason, /Allow the Chrome extension to fetch it/u)
+    assert.equal(context.services.approval.asked.length, 2)
+    assert.match(context.services.approval.asked[1].reason, /Allow the Chrome extension to fetch it/u)
     assert.equal(JSON.stringify(result).includes('retryToken'), false)
     assert.deepEqual(await readFile(join(root, '.tmp', 'downloads', 'inv.pdf')), pdf)
   })
 
   it('fails closed when no sandbox backend is usable and unsafe downloads is off', async () => {
-    context = fakePluginContext({ root, noSandboxBackend: true })
+    context = fakePluginContext({ root, noSandboxBackend: true, approvals: ['allowed-once'] })
     await apply(context)
     const pdf = Buffer.from('%PDF-1.7 confined')
-    const answer = await pairAndAnswer(context, () => ({
+    const answer = await answerWithTab(() => ({
       captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
       contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
       url: 'https://shop.test/a.pdf', sourceOrigin: 'https://shop.test', navigated: false, also: [],
@@ -288,21 +299,23 @@ describe('dsh_browser_capture_download', () => {
     }))
     const pending = tool().execute({ tabId: 7, selector: 'a' }, exec())
     await answer()
+    await answer()
     await assert.rejects(pending, /no sandbox backend is usable/u)
     await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
   })
 
   it('writes unconfined and reports it when no backend is usable and unsafe downloads is on', async () => {
-    context = fakePluginContext({ root, noSandboxBackend: true })
+    context = fakePluginContext({ root, noSandboxBackend: true, approvals: ['allowed-once'] })
     await apply(context)
     const pdf = Buffer.from('%PDF-1.7 unconfined')
-    const answer = await pairAndAnswer(context, () => ({
+    const answer = await answerWithTab(() => ({
       captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
       contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
       url: 'https://shop.test/a.pdf', sourceOrigin: 'https://shop.test', navigated: false, also: [],
       unsafeDownloads: true,
     }))
     const pending = tool().execute({ tabId: 7, selector: 'a' }, exec())
+    await answer()
     await answer()
     const result = await pending
     assert.equal(result.saved, true)
@@ -314,16 +327,17 @@ describe('dsh_browser_capture_download', () => {
   })
 
   it('keeps the confined write when a backend is usable even if unsafe downloads is on', async () => {
-    context = fakePluginContext({ root })
+    context = fakePluginContext({ root, approvals: ['allowed-once'] })
     await apply(context)
     const pdf = Buffer.from('%PDF-1.7 confined')
-    const answer = await pairAndAnswer(context, () => ({
+    const answer = await answerWithTab(() => ({
       captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
       contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
       url: 'https://shop.test/a.pdf', sourceOrigin: 'https://shop.test', navigated: false, also: [],
       unsafeDownloads: true,
     }))
     const pending = tool().execute({ tabId: 7, selector: 'a' }, exec())
+    await answer()
     await answer()
     const result = await pending
     assert.equal(result.saved, true)
@@ -338,9 +352,7 @@ describe('dsh_browser_capture_download', () => {
 
   /** Pair a fake extension that answers every polled command through `reply`. */
   async function pairAndServe(reply) {
-    const pairingCode = (await context.credentials.readRecord(PAIRING_KEY)).key
-    const { pairToken } = await call(context, 'authorize', { pairingCode })
-    const { sessionToken } = await call(context, 'connect', { pairToken })
+    const sessionToken = await pairSession(context)
     const seen = []
     let stopped = false
     const loop = (async () => {
@@ -363,10 +375,13 @@ describe('dsh_browser_capture_download', () => {
   })
 
   it('reports a confirmed save so the extension can erase the paused download, without exposing the id', async () => {
-    context = fakePluginContext({ root })
+    context = fakePluginContext({ root, approvals: ['allowed-once'] })
     await apply(context)
     const pdf = Buffer.from('%PDF-1.7 saved')
-    const server = await pairAndServe(command => command.method === 'page.captureDownload' ? capturedPdf(pdf) : { settled: true })
+    const server = await pairAndServe(command => {
+      if (command.method === 'tabs.list') return shopTabs
+      return command.method === 'page.captureDownload' ? capturedPdf(pdf) : { settled: true }
+    })
     try {
       const result = await tool().execute({ tabId: 7, selector: 'a' }, exec())
       assert.equal(result.saved, true)
@@ -388,10 +403,13 @@ describe('dsh_browser_capture_download', () => {
       // clean Downloads folder.
       [{ settled: true }, { leftInDownloads: 'unknown', cleanup: 'the extension did not report what it left in Downloads' }],
     ]) {
-      context = fakePluginContext({ root })
+      context = fakePluginContext({ root, approvals: ['allowed-once'] })
       await apply(context)
       const pdf = Buffer.from('%PDF-1.7 report')
-      const server = await pairAndServe(command => command.method === 'page.captureDownload' ? capturedPdf(pdf) : reply)
+      const server = await pairAndServe(command => {
+        if (command.method === 'tabs.list') return shopTabs
+        return command.method === 'page.captureDownload' ? capturedPdf(pdf) : reply
+      })
       try {
         const result = await tool().execute({ tabId: 7, selector: 'a', filename: 'r-' + String(Math.random()).slice(2) + '.pdf' }, exec())
         assert.equal(result.saved, true)
@@ -409,12 +427,15 @@ describe('dsh_browser_capture_download', () => {
   })
 
   it('reports a failed save so the extension resumes the paused download, and says what was resumed', async () => {
-    context = fakePluginContext({ root })
+    context = fakePluginContext({ root, approvals: ['allowed-once'] })
     await apply(context)
     const notPdf = Buffer.from('<html>not a pdf</html>')
-    const server = await pairAndServe(command => command.method === 'page.captureDownload'
-      ? { ...capturedPdf(notPdf), contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.exe"' }
-      : { settled: true, saved: false, removed: 0, leftInDownloads: 1 })
+    const server = await pairAndServe(command => {
+      if (command.method === 'tabs.list') return shopTabs
+      return command.method === 'page.captureDownload'
+        ? { ...capturedPdf(notPdf), contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.exe"' }
+        : { settled: true, saved: false, removed: 0, leftInDownloads: 1 }
+    })
     try {
       const error = await tool().execute({ tabId: 7, selector: 'a', filename: 'a.pdf' }, exec())
         .then(() => undefined, failure => failure)
@@ -430,7 +451,7 @@ describe('dsh_browser_capture_download', () => {
   })
 
   it('reports a dialog that interrupts the capture without saving or settling twice', async () => {
-    context = fakePluginContext({ root })
+    context = fakePluginContext({ root, approvals: ['allowed-once'] })
     await apply(context)
     // The dialog question is answered in-process; the extension answers the
     // inspect and respond commands, as the real one does.
@@ -440,6 +461,7 @@ describe('dsh_browser_capture_download', () => {
       },
     }
     const server = await pairAndServe(command => {
+      if (command.method === 'tabs.list') return shopTabs
       if (command.method === 'page.captureDownload') return { blockedByDialog: 'd1' }
       if (command.method === 'page.dialogInspect') {
         return {
@@ -473,9 +495,9 @@ describe('dsh_browser_capture_download', () => {
   })
 
   it('saves nothing and names only the origin when the credentialed retry is refused', async () => {
-    context = fakePluginContext({ root, approvals: ['rejected'] })
+    context = fakePluginContext({ root, approvals: ['allowed-once', 'rejected'] })
     await apply(context)
-    const answer = await pairAndAnswer(context, command => {
+    const answer = await answerWithTab(command => {
       if (command.method === 'page.captureDownload') {
         return {
           captured: true,
@@ -501,6 +523,7 @@ describe('dsh_browser_capture_download', () => {
     })
     const pending = tool().execute({ tabId: 7, selector: '#download' }, exec())
     pending.catch(() => {})
+    assert.equal((await answer()).method, 'tabs.list')
     assert.equal((await answer()).method, 'page.captureDownload')
     assert.equal((await answer()).method, 'page.fetchFile')
     // The refusal must still be reported, so the extension resumes the download.
@@ -509,6 +532,36 @@ describe('dsh_browser_capture_download', () => {
     assert.match(error.message, /credentialed request to https:\/\/shop\.test\. Nothing was saved/u)
     assert.doesNotMatch(error.message, /dl\?id=42|retry-secret/u)
     assert.deepEqual(finish.params, { captureId: 'cap-refused', saved: false })
+    await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
+  })
+
+  it('refuses to click when approval is declined or unavailable', async () => {
+    context = fakePluginContext({ root, approvals: ['rejected'] })
+    await apply(context)
+    const answer = await answerWithTab(() => { throw new Error('must not click without approval') })
+    const pending = tool().execute({ tabId: 7, selector: '#download' }, exec())
+    assert.equal((await answer()).method, 'tabs.list')
+    await assert.rejects(pending, /declined/u)
+    assert.match(context.services.approval.asked[0].reason, /https:\/\/shop\.test/u)
+    await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
+  })
+
+  it('refuses a captured download URL targeting the DSH Web origin', async () => {
+    context = fakePluginContext({ root, approvals: ['allowed-once'] })
+    await apply(context)
+    const answer = await answerWithTab(() => ({
+      captured: true,
+      source: 'url',
+      via: 'window-open',
+      url: 'http://127.0.0.1:3080/api/secrets',
+      contentType: '',
+      navigated: false,
+      also: [],
+    }))
+    const pending = tool().execute({ tabId: 7, selector: '#download' }, exec())
+    await answer()
+    await answer()
+    await assert.rejects(pending, /DSH Web origin/u)
     await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
   })
 })

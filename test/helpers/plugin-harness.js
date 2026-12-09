@@ -97,11 +97,17 @@ export async function call(context, path, body) {
   return text === '' ? undefined : JSON.parse(text)
 }
 
-/** Pair a fake extension, then answer the first command it polls with `reply`. */
-export async function pairAndAnswer(context, reply) {
+/** Pair a fake extension and return its sessionToken. */
+export async function pairSession(context) {
   const pairingCode = (await context.credentials.readRecord(PAIRING_KEY)).key
   const { pairToken } = await call(context, 'authorize', { pairingCode })
   const { sessionToken } = await call(context, 'connect', { pairToken })
+  return sessionToken
+}
+
+/** Pair a fake extension, then answer the first command it polls with `reply`. */
+export async function pairAndAnswer(context, reply) {
+  const sessionToken = await pairSession(context)
   return async () => {
     let commands = []
     while (commands.length === 0) ({ commands } = await call(context, 'poll', { sessionToken }))

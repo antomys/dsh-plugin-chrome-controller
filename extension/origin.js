@@ -1,6 +1,108 @@
 export const DEFAULT_DSH_ORIGIN = 'http://127.0.0.1:3080'
 export const DOMAIN_FILTER_KEY = 'dshBrowserDomainFilter'
 export const NOTE_CONTEXT_MATCHING_KEY = 'dshNoteContextMatching'
+const LOOPBACK_IPV4 = /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/u
+const LOOPBACK_IPV6_MAPPED = /^\[::ffff:(?:127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|7f[0-9a-f]{2}:[0-9a-f]{1,4})\]$/u
+
+export function isLoopbackHostname(hostname) {
+  if (typeof hostname !== 'string') return false
+  const lower = hostname.toLowerCase()
+  const bare = lower.replace(/\.+$/u, '')
+  return bare === 'localhost'
+    || bare.endsWith('.localhost')
+    || lower === '[::1]'
+    || LOOPBACK_IPV4.test(lower)
+    || LOOPBACK_IPV6_MAPPED.test(lower)
+}
+
+export function isBlankTabUrl(value) {
+  return value === '' || value === 'about:blank' || value === 'chrome://newtab' || value === 'chrome://newtab/'
+}
+
+export function isBlankFrameUrl(value) {
+  return value === 'about:blank' || value === 'about:srcdoc'
+}
+
+export function isHttpOrHttpsUrl(value) {
+  if (typeof value !== 'string') return false
+  try {
+    const url = new URL(value)
+    return url.protocol === 'http:' || url.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+export function isHttpOrBlobHttpUrl(value) {
+  if (typeof value !== 'string') return false
+  try {
+    const url = new URL(value)
+    if (url.protocol === 'http:' || url.protocol === 'https:') return true
+    if (url.protocol === 'blob:') return isHttpOrHttpsUrl(url.origin)
+    return false
+  } catch {
+    return false
+  }
+}
+
+export function effectivePort(url) {
+  return url.port || (url.protocol === 'http:' ? '80' : '443')
+}
+
+export function parseTrustedHostAuthority(entry) {
+  if (typeof entry !== 'string') return undefined
+  const trimmed = entry.trim()
+  if (trimmed === '' || /[\s/\\?#]/u.test(trimmed)) return undefined
+  try {
+    const parsed = new URL('https://' + trimmed)
+    if (parsed.username !== '' || parsed.password !== '') return undefined
+    return { hostname: parsed.hostname.toLowerCase(), port: parsed.port }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Whether a cookie name belongs to DSH Web's browser session authentication
+ * (`dsh-auth-<hash>`). Cookies are host-scoped in browsers, so stripping DSH
+ * auth cookies by name prevents leakage on sibling localhost ports without
+ * stripping a local dev server's own cookies.
+ */
+export function isDshAuthCookieName(name) {
+  return typeof name === 'string' && /^dsh-auth-/iu.test(name.trim())
+}
+
+/**
+ * Build a predicate blocking the active/saved DSH Web origin, its loopback
+ * aliases on the exact DSH port, and any configured DSH trustedHosts.
+ */
+export function createDshOriginBlocker(dshOrigin, trustedHosts = []) {
+  const normalized = normalizeDshOrigin(dshOrigin) ?? DEFAULT_DSH_ORIGIN
+  const dshUrl = new URL(normalized)
+  const dshHostname = dshUrl.hostname.toLowerCase()
+  const dshPort = effectivePort(dshUrl)
+  const dshIsLoopback = isLoopbackHostname(dshHostname)
+  const trusted = (Array.isArray(trustedHosts) ? trustedHosts : [])
+    .map(parseTrustedHostAuthority)
+    .filter(Boolean)
+
+  return candidateUrl => {
+    if (typeof candidateUrl !== 'string') return false
+    let url
+    try {
+      url = new URL(candidateUrl)
+      if (url.protocol === 'blob:') url = new URL(url.origin)
+    } catch {
+      return false
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+    const hostname = url.hostname.toLowerCase()
+    const port = effectivePort(url)
+    if (hostname === dshHostname && port === dshPort) return true
+    if (dshIsLoopback && (isLoopbackHostname(hostname) || hostname === '0.0.0.0' || hostname === '[::]' || hostname === '[::ffff:0:0]') && port === dshPort) return true
+    return trusted.some(item => hostname === item.hostname && (item.port === '' || port === item.port))
+  }
+}
 
 /**
  * Normalize a user-supplied DSH Web origin. Loopback hosts may use HTTP or
@@ -14,8 +116,7 @@ export function normalizeDshOrigin(value) {
   try {
     const url = new URL(value.trim())
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
-    const loopback = url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '[::1]'
-    if (!loopback && url.protocol !== 'https:') return undefined
+    if (!isLoopbackHostname(url.hostname) && url.protocol !== 'https:') return undefined
     return url.origin
   } catch {
     return undefined
@@ -73,8 +174,8 @@ function compileDomainRule(entry) {
   const suffixMatches = domainOnly ? undefined : compileUrlSuffix(url.href.slice(url.origin.length))
   const defaultPortOnly = !domainOnly && portText === undefined
 
-  return (candidate, blob) => {
-    if (!domainOnly && (blob || (scheme !== '*' && candidate.protocol !== scheme + ':'))) return false
+  return candidate => {
+    if (!domainOnly && scheme !== '*' && candidate.protocol !== scheme + ':') return false
     if (!anyHost) {
       const hostname = bareHostname(candidate.hostname)
       const exactHost = domainOnly ? hostname === domain : candidate.hostname === exactHostname
@@ -132,4 +233,15 @@ export function compileDomainFilter(stored) {
       return mode === 'whitelist' ? matched : !matched
     },
   }
+}
+
+/**
+ * Enforce scheme allowlist (`http:`/`https:`, plus `blob:` when explicitly permitted),
+ * hard-deny of the DSH Web origin, and the user's Site Access domain filter.
+ */
+export function isAllowedExtensionUrl(policy, value, { allowBlob = false } = {}) {
+  const schemeOk = allowBlob ? isHttpOrBlobHttpUrl(value) : isHttpOrHttpsUrl(value)
+  if (!schemeOk) return false
+  if (policy?.isDshOrigin?.(value) === true) return false
+  return policy?.mode === 'off' ? true : policy.allows(value, { allowBlob })
 }

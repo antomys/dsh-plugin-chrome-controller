@@ -4,6 +4,7 @@ import { describe, it } from 'node:test'
 import {
   CAPTURE_MIME_POLICY, isRejectedMimeType, matchesAccept, requireAcceptList, selectDownloadCandidate,
 } from '../extension/download-capture.js'
+import { compileDomainFilter, isAllowedExtensionUrl } from '../extension/origin.js'
 
 /** One recorded capture candidate, as the extension's four sources describe it. */
 function candidate(overrides = {}) {
@@ -516,7 +517,8 @@ function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClic
   return new Function(
     'chrome', 'withDebugger', 'requireTabId', 'requireClickTarget', 'resolveClickPoint',
     'visualCursorMove', 'dispatchClickAt', 'runInFrame', 'isRecord', 'delay', 'debuggerCommand',
-    'matchesAccept', 'selectDownloadCandidate', 'requireAcceptList', 'fetchFileAsBase64', 'CAPTURE_MIME_POLICY', body,
+    'matchesAccept', 'selectDownloadCandidate', 'requireAcceptList', 'fetchFileAsBase64', 'CAPTURE_MIME_POLICY',
+    'getDomainFilter', 'isAllowedExtensionUrl', 'requireExpectedOrigin', body,
   )(
     chrome,
     async (_tabId, operation) => operation({ tabId: 7 }),
@@ -535,6 +537,14 @@ function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClic
     // The real injection is never run here: runInFrame recognizes this marker name.
     async function fetchFileAsBase64() { return undefined },
     CAPTURE_MIME_POLICY,
+    async () => compileDomainFilter(),
+    isAllowedExtensionUrl,
+    (expectedOrigin, actualUrl) => {
+      if (expectedOrigin === undefined) return
+      let actualOrigin
+      try { actualOrigin = new URL(actualUrl).origin } catch { actualOrigin = '' }
+      if (actualOrigin !== expectedOrigin) throw new Error('Tab origin changed after approval.')
+    },
   )
 }
 
@@ -1905,8 +1915,11 @@ describe('capture download orchestration', () => {
 describe('capture download and later dialogs', () => {
   it('still reports a confirm dialog that opens after the capture finished', { timeout: 5_000 }, async () => {
     const { createContext, runInContext } = await import('node:vm')
-    const { SENSITIVE_QUERY_KEY } = await import('../extension/evaluation-sanitize.js')
-    const { DOMAIN_FILTER_KEY, compileDomainFilter } = await import('../extension/origin.js')
+    const { SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText } = await import('../extension/evaluation-sanitize.js')
+    const {
+      DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
+      isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isDshAuthCookieName, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
+    } = await import('../extension/origin.js')
     const { normalizeText, selectElementTarget, validateTargetDeclaration } = await import('../extension/element-target.js')
     const worker = source.slice(0, source.indexOf('chrome.runtime.onInstalled.addListener'))
       .replace(/^import\s[\s\S]*?from\s+'[^']+'\r?\n/gmu, '')
@@ -1920,6 +1933,9 @@ describe('capture download and later dialogs', () => {
     const context = createContext({
       SENSITIVE_QUERY_KEY, normalizeText, selectElementTarget, validateTargetDeclaration, matchesAccept, selectDownloadCandidate,
       DOMAIN_FILTER_KEY, compileDomainFilter, AbortController, AbortSignal, URL, crypto, performance, setTimeout, clearTimeout,
+      SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText,
+      DEFAULT_DSH_ORIGIN, createDshOriginBlocker,
+      isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isDshAuthCookieName, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
       chrome: {
         storage: {
           onChanged: { addListener() {} },
@@ -1929,6 +1945,10 @@ describe('capture download and later dialogs', () => {
         alarms: { async create() {}, async clear() {} },
         tabs: { async get() { return { id: 42, url: 'https://shop.test/' } }, async sendMessage() {}, onCreated: listenerSet(), onUpdated: listenerSet() },
         downloads: { onCreated: listenerSet() },
+        webNavigation: {
+          onCommitted: listenerSet(), onHistoryStateUpdated: listenerSet(), onReferenceFragmentUpdated: listenerSet(),
+          async getFrame() { return { url: 'https://shop.test/', parentFrameId: -1 } },
+        },
         scripting: { async executeScript() { throw new Error('no injection in this test') } },
         debugger: {
           async attach() {},

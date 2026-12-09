@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { describe, it } from 'node:test'
-import { SENSITIVE_QUERY_KEY, elideDataUrl } from '../extension/evaluation-sanitize.js'
+import { SENSITIVE_EXACT_QUERY_KEY, SENSITIVE_QUERY_KEY, elideDataUrl, redactSensitiveText } from '../extension/evaluation-sanitize.js'
 import { apply } from '../lib/index.js'
 import { call, fakePluginContext, pairAndAnswer } from './helpers/plugin-harness.js'
 
@@ -16,12 +16,13 @@ function extractFunction(name) {
 }
 function loadNetworkHelpers() {
   const body = [
-    ...['isRecord', 'redactNetworkUrl', 'redactNetworkPath', 'redactNetworkHeaders', 'filterNetworkRequests'].map(extractFunction),
-    'return { redactNetworkUrl, redactNetworkPath, redactNetworkHeaders, filterNetworkRequests }',
+    ...['isRecord', 'redactNetworkUrl', 'redactNetworkPath', 'redactNetworkLocation', 'redactNetworkHeaders', 'filterNetworkRequests'].map(extractFunction),
+    'return { redactNetworkUrl, redactNetworkPath, redactNetworkLocation, redactNetworkHeaders, filterNetworkRequests }',
   ].join('\n')
-  return new Function('elideDataUrl', 'SENSITIVE_QUERY_KEY_PATTERN', 'SENSITIVE_HEADER_PATTERN', body)(
+  return new Function('elideDataUrl', 'SENSITIVE_QUERY_KEY_PATTERN', 'SENSITIVE_EXACT_QUERY_KEY', 'SENSITIVE_HEADER_PATTERN', body)(
     elideDataUrl,
     new RegExp('(?:' + SENSITIVE_QUERY_KEY + ')', 'iu'),
+    SENSITIVE_EXACT_QUERY_KEY,
     new RegExp('(?:' + SENSITIVE_QUERY_KEY + '|proxy-auth)', 'iu'),
   )
 }
@@ -45,11 +46,11 @@ describe('redactNetworkUrl', () => {
     assert.equal(redactNetworkUrl(bare), 'data:application/octet-stream;base64,…[' + String(bare.length) + ' chars elided]')
   })
 
-  it('redacts every key in the shared sensitive list, including expires', () => {
-    const url = 'https://shop.test/x?expires=1&csrf=2&cookie=3&id=4'
+  it('redacts every key in the shared sensitive list, including expires, code, state, and id_token', () => {
+    const url = 'https://shop.test/x?expires=1&csrf=2&cookie=3&code=oauth1&state=st2&id_token=jwt3&country_code=US&id=4'
     assert.equal(
       redactNetworkUrl(url),
-      'https://shop.test/x?expires=%5BREDACTED%5D&csrf=%5BREDACTED%5D&cookie=%5BREDACTED%5D&id=4',
+      'https://shop.test/x?expires=%5BREDACTED%5D&csrf=%5BREDACTED%5D&cookie=%5BREDACTED%5D&code=%5BREDACTED%5D&state=%5BREDACTED%5D&id_token=%5BREDACTED%5D&country_code=US&id=4',
     )
   })
 
@@ -77,6 +78,15 @@ describe('data: URLs through network headers and paths', () => {
   it('elides a data: URL passed to redactNetworkPath', () => {
     assert.equal(redactNetworkPath(DATA_PAYLOAD), DATA_PLACEHOLDER)
     assert.equal(redactNetworkPath('/invoice?token=abc', 'https://shop.test'), '/invoice?token=%5BREDACTED%5D')
+  })
+
+  it('redacts Location redirect headers and response body tokens by default', () => {
+    const headers = redactNetworkHeaders({ location: 'https://app.test/cb?code=secret&state=s1#id_token=tok' }, false, 'https://app.test/')
+    assert.equal(headers.location, 'https://app.test/cb?code=%5BREDACTED%5D&state=%5BREDACTED%5D#[REDACTED]')
+    const rel = redactNetworkHeaders({ location: '/cb?code=secret&id=1' }, false, 'https://app.test/')
+    assert.equal(rel.location, '/cb?code=%5BREDACTED%5D&id=1')
+    const raw = redactSensitiveText('{"access_token":"abc123","id_token":"jwt456"} Authorization: Bearer secret')
+    assert.ok(!raw.includes('abc123') && !raw.includes('jwt456') && !raw.includes('secret'))
   })
 })
 

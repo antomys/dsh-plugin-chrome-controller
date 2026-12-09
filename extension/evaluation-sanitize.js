@@ -23,7 +23,8 @@ const BASE64_RUN_PATTERN = new RegExp('[A-Za-z0-9+/=_-]{' + String(BASE64_RUN_MI
 // Query parameters whose value is a credential or a short-lived signed value.
 // Exported so snapshot and network redaction use this exact list instead of
 // restating (and drifting from) it.
-export const SENSITIVE_QUERY_KEY = 'token|key|secret|password|passwd|auth|session|cookie|csrf|signature|credential|expires|email'
+export const SENSITIVE_QUERY_KEY = 'token|key|secret|password|passwd|auth|session|cookie|csrf|signature|credential|expires|email|id_token'
+export const SENSITIVE_EXACT_QUERY_KEY = /^(?:code|state|id_token)$/iu
 // Object fields that are always credentials, regardless of their shape.
 const SENSITIVE_OBJECT_KEY = /^(?:access_?token|refresh_?token|id_?token|bearer|authorization|api_?key|secret|password|passwd|session_?id)$/iu
 
@@ -33,8 +34,9 @@ const SENSITIVE_OBJECT_KEY = /^(?:access_?token|refresh_?token|id_?token|bearer|
 // module, and both places apply the same rules.
 export const TOKEN_MASK_RULES = Object.freeze([
   ['([?&][^=&#\\s"\'`]*?(?:' + SENSITIVE_QUERY_KEY + ')[^=&#\\s"\'`]*=)([^&#\\s"\'`]*)', 'gi'],
+  ['([?&](?:code|state|id_token)=)([^&#\\s"\'`]*)', 'gi'],
   ['(access_token(?:=|%3D))([^&"\'\\s]+)', 'gi'],
-  ['(["\']access_token["\']\\s*:\\s*["\'])([^"\']+)', 'gi'],
+  ['(["\'](?:access_token|id_token|refresh_token)["\']\\s*:\\s*["\'])([^"\']+)', 'gi'],
   ['(authorization["\']?\\s*[:=]\\s*["\']?bearer\\s+)([^"\'\\s]+)', 'gi'],
   ['(\\bbearer\\s+)([A-Za-z0-9._~+/=-]+)', 'gi'],
 ])
@@ -125,6 +127,10 @@ export function elideDataUrl(dataUrl) {
   const mime = /^([^;]+)/u.exec(metadata)?.[1]?.trim()
     || (isBase64 ? 'application/octet-stream' : 'data')
   return 'data:' + mime + (isBase64 ? ';base64,' : ',') + '…[' + String(text.length) + ' chars elided]'
+}
+
+export function redactSensitiveText(text) {
+  return sanitizeString(String(text ?? ''), { elided: 0, redacted: 0 })
 }
 
 function maskTokens(text, counts) {

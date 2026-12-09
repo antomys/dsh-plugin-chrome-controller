@@ -3,8 +3,12 @@ import { readFile } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
-import { SENSITIVE_QUERY_KEY } from '../extension/evaluation-sanitize.js'
-import { DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, parseDomainFilterEntries } from '../extension/origin.js'
+import { SENSITIVE_EXACT_QUERY_KEY, SENSITIVE_QUERY_KEY, redactSensitiveText } from '../extension/evaluation-sanitize.js'
+import {
+  DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter,
+  createDshOriginBlocker, isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isDshAuthCookieName,
+  isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin, parseDomainFilterEntries,
+} from '../extension/origin.js'
 import { BrowserExtensionBridge } from '../lib/bridge.js'
 import { apply } from '../lib/index.js'
 
@@ -457,7 +461,7 @@ describe('extension site access rules', () => {
 })
 
 it('enforces saved URL rules on tab access and same-document navigation', { timeout: 2_000 }, async () => {
-  const url = 'http://127.0.0.1:3080/'
+  const url = 'http://127.0.0.1:4080/'
   const denied = url + 'account'
   const stored = { mode: 'whitelist', domains: [url] }
   const tab = { id: 42, url }
@@ -472,8 +476,10 @@ it('enforces saved URL rules on tab access and same-document navigation', { time
     }]
   }))
   const context = createContext({
-    SENSITIVE_QUERY_KEY,
-    AbortController, AbortSignal, URL, DOMAIN_FILTER_KEY, compileDomainFilter,
+    SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText,
+    AbortController, AbortSignal, URL,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker, isDshAuthCookieName,
+    isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
     chrome: {
       storage: {
         onChanged: { addListener() {} },
@@ -514,15 +520,21 @@ it('unblocks a suspended Chrome command without running the rest of its sequence
   let domainPolicy
   const url = 'https://example.com/form?private=1'
   const context = createContext({
-    SENSITIVE_QUERY_KEY,
+    SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText,
     AbortController, AbortSignal, URL, crypto, performance, setTimeout, clearTimeout,
-    DOMAIN_FILTER_KEY, compileDomainFilter,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker, isDshAuthCookieName,
+    isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
     chrome: {
       storage: {
         onChanged: { addListener() {} },
         local: { async setAccessLevel() {}, async get() { return { [DOMAIN_FILTER_KEY]: domainPolicy } } },
       },
       tabs: { async get() { return { url } } },
+      webNavigation: {
+        onCommitted: { addListener() {}, removeListener() {} },
+        onHistoryStateUpdated: { addListener() {}, removeListener() {} },
+        onReferenceFragmentUpdated: { addListener() {}, removeListener() {} },
+      },
       debugger: {
         async attach() {},
         async sendCommand(target, method, params) {
@@ -663,16 +675,23 @@ async function dropdownFixture({ searchable = false, replaceOnHover = false, com
   if (searchable) option.attributes.hidden = ''
 
   const context = createContext({
-    SENSITIVE_QUERY_KEY,
-    AbortController, AbortSignal, crypto, performance, clearTimeout, Event,
+    SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText,
+    AbortController, AbortSignal, URL, crypto, performance, clearTimeout, Event,
     Date: class extends Date { static now() { return now } },
     setTimeout(callback, ms) { return setTimeout(() => { now += ms; callback() }, 0) },
     document, window: { innerWidth: 800, innerHeight: 600 },
     HTMLInputElement: Input, HTMLSelectElement: Select, HTMLTextAreaElement: class {},
     ShadowRoot: class {}, getComputedStyle: () => ({ pointerEvents: 'auto' }),
-    DOMAIN_FILTER_KEY, compileDomainFilter,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker, isDshAuthCookieName,
+    isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
     chrome: {
       storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
+      tabs: { async get() { return { id: 42, url: 'https://example.test/' } } },
+      webNavigation: {
+        onCommitted: { addListener() {}, removeListener() {} },
+        onHistoryStateUpdated: { addListener() {}, removeListener() {} },
+        onReferenceFragmentUpdated: { addListener() {}, removeListener() {} },
+      },
       debugger: {
         async sendCommand(_target, method, params) {
           switch (method) {
@@ -858,7 +877,7 @@ async function paginationFixture(pages, { links = false, stall = false, replaceN
     elementFromPoint() { return visibleNext },
   }
   const context = createContext({
-    SENSITIVE_QUERY_KEY,
+    SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText,
     AbortController, AbortSignal, URL, performance, clearTimeout, document,
     Date: class extends Date { static now() { return now } },
     setTimeout(callback, ms) { return setTimeout(() => { now += ms; callback() }, 0) },
@@ -866,10 +885,16 @@ async function paginationFixture(pages, { links = false, stall = false, replaceN
     window: { innerWidth: 800, innerHeight: 600 },
     HTMLTableElement: Table, HTMLElement: Element, HTMLButtonElement: Button, HTMLInputElement: class {}, ShadowRoot: class {},
     getComputedStyle: () => ({ pointerEvents: 'auto' }),
-    DOMAIN_FILTER_KEY, compileDomainFilter,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker, isDshAuthCookieName,
+    isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
     chrome: {
       storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
       tabs: { async get() { return { url: currentUrl() } } },
+      webNavigation: {
+        onCommitted: { addListener() {}, removeListener() {} },
+        onHistoryStateUpdated: { addListener() {}, removeListener() {} },
+        onReferenceFragmentUpdated: { addListener() {}, removeListener() {} },
+      },
       debugger: {
         async sendCommand(_target, method, params) {
           switch (method) {
@@ -1037,10 +1062,12 @@ async function noteContextFixture(url = 'https://notes.example/settings') {
   const window = {}
   window.top = window
   const context = createContext({
-    SENSITIVE_QUERY_KEY,
+    SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText,
     document, window, location: { href: url },
     XPathResult: { FIRST_ORDERED_NODE_TYPE: 9 }, Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
     URL, TextEncoder, crypto, setTimeout, clearTimeout, performance, NOTE_CONTEXT_MATCHING_KEY,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker, isDshAuthCookieName,
+    isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
     chrome: {
       runtime: { id: 'fixture', getURL: name => extensionOrigin + '/' + name },
       windows: { async create() {} },

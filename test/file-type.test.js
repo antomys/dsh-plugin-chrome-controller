@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { detectKind, expectedKindForMime, expectedKindForName, verifyContent } from '../lib/file-type.js'
+import { detectKind, expectedKindForMime, expectedKindForName, verifyContent, verifyWorkbookContent, verifyWorkbookText } from '../lib/file-type.js'
 import { MAX_FILE_NAME_CHARS, sanitizeFileName } from '../lib/workspace-file.js'
 import { PAGE_ERROR_PREFIX } from '../extension/page-content.js'
 
@@ -204,5 +204,75 @@ describe('naming a nameless save by the exact format', () => {
   it('never renames a name that already has an extension', () => {
     assert.equal(verifyContent({ fileName: 'report.xlsx', contentType: undefined, data: zipEntries(['[Content_Types].xml', 'xl/workbook.xml']) }).fileName, 'report.xlsx')
     assert.equal(verifyContent({ fileName: 'export.csv', contentType: undefined, data: Buffer.from('a,b\n1,2\n3,4\n') }).fileName, 'export.csv')
+  })
+})
+
+describe('verifyWorkbookContent', () => {
+  const OLE2 = bytes('\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\x00\x00\x00\x00')
+
+  it('detects legacy OLE2 (.xls) and accepts .xlsx, .xlsm, .xls, .ods, .csv, and .tsv exports', () => {
+    assert.equal(detectKind(OLE2), 'ole2')
+    assert.equal(expectedKindForName('legacy.xls'), 'ole2')
+    assert.equal(expectedKindForMime('application/vnd.ms-excel'), 'ole2')
+
+    const xlsx = verifyWorkbookContent({ data: zipEntries(['[Content_Types].xml', 'xl/workbook.xml']) })
+    assert.equal(xlsx.fileName, 'workbook.xlsx')
+    assert.equal(xlsx.kind, 'zip')
+
+    const xlsm = verifyWorkbookContent({ data: zipEntries(['[Content_Types].xml', 'xl/workbook.xml', 'xl/vbaProject.bin']) })
+    assert.equal(xlsm.fileName, 'workbook.xlsm')
+
+    const xls = verifyWorkbookContent({ contentType: 'application/vnd.ms-excel', data: OLE2 })
+    assert.equal(xls.fileName, 'workbook.xls')
+    assert.equal(xls.kind, 'ole2')
+
+    const ods = verifyWorkbookContent({ data: zipEntries([['mimetype', 'application/vnd.oasis.opendocument.spreadsheet'], 'content.xml']) })
+    assert.equal(ods.fileName, 'workbook.ods')
+
+    const csv = verifyWorkbookContent({ contentType: 'text/csv; charset=utf-8', data: Buffer.from('date,amount\n2026-11-18,42.00\n2026-11-19,7.50\n') })
+    assert.equal(csv.fileName, 'workbook.csv')
+    assert.equal(csv.kind, 'text')
+
+    const tsv = verifyWorkbookContent({ contentType: 'text/tab-separated-values', data: Buffer.from('name\tqty\na\t2\nb\t3\n') })
+    assert.equal(tsv.fileName, 'workbook.tsv')
+  })
+
+  it('rejects empty bodies, HTML error pages, non-workbook binaries, non-spreadsheet ZIPs, and JSON/XML/prose text', () => {
+    assert.throws(() => verifyWorkbookContent({ data: Buffer.alloc(0) }), /empty/u)
+    assert.throws(
+      () => verifyWorkbookContent({ contentType: 'text/html', data: AMAZON_ERROR }),
+      error => error.message.startsWith(PAGE_ERROR_PREFIX) && /HTML page/u.test(error.message),
+    )
+    assert.throws(
+      () => verifyWorkbookContent({ contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', data: AMAZON_ERROR }),
+      error => error.message.startsWith(PAGE_ERROR_PREFIX) && /HTML page/u.test(error.message),
+    )
+    assert.throws(() => verifyWorkbookContent({ data: PNG }), /Expected a workbook file.*PNG image/u)
+    // Reject unknown binaries (e.g. MZ executable, random bytes).
+    assert.throws(() => verifyWorkbookContent({ data: Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]) }), /unrecognised binary/u)
+    assert.throws(() => verifyWorkbookContent({ data: Buffer.from([0x00, 0xff, 0x13, 0x37, 0xde, 0xad, 0xbe, 0xef]) }), /unrecognised binary/u)
+    // Reject non-spreadsheet ZIP archives (.zip, .docx, .pptx, .epub) even with spreadsheet Content-Type.
+    assert.throws(
+      () => verifyWorkbookContent({ contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', data: zipEntries(['readme.txt']) }),
+      /\.zip archive/u,
+    )
+    assert.throws(
+      () => verifyWorkbookContent({ data: zipEntries(['[Content_Types].xml', 'word/document.xml']) }),
+      /\.docx archive/u,
+    )
+    // Reject JSON, XML, and non-tabular plain text.
+    assert.throws(() => verifyWorkbookContent({ contentType: 'application/json', data: Buffer.from('{"error":"unauthorized"}\n') }), /structured text/u)
+    assert.throws(() => verifyWorkbookContent({ contentType: 'text/csv', data: Buffer.from('{"error":"unauthorized"}\n') }), /structured text/u)
+    assert.throws(() => verifyWorkbookContent({ contentType: 'application/xml', data: Buffer.from('<?xml version="1.0"?><error>denied</error>') }), /structured text/u)
+    assert.throws(() => verifyWorkbookContent({ contentType: 'text/plain', data: Buffer.from('Access denied\nPlease sign in\n') }), /plain text/u)
+
+    // verifyWorkbookText rejects empty, whitespace-only, and HTML responses while accepting tabular text.
+    assert.doesNotThrow(() => verifyWorkbookText('A1\tB1\n1\t2\n'))
+    assert.throws(() => verifyWorkbookText(''), /empty/u)
+    assert.throws(() => verifyWorkbookText('   \n\t  '), /empty/u)
+    assert.throws(
+      () => verifyWorkbookText('<!doctype html><html><title>Sign in</title></html>'),
+      error => error.message.startsWith(PAGE_ERROR_PREFIX) && /HTML page/u.test(error.message),
+    )
   })
 })

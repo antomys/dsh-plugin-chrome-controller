@@ -2,8 +2,9 @@
 // the service worker. The worker cannot touch navigator.clipboard directly, so
 // it relays DSH_CLIPBOARD messages here. Only created when the user enabled
 // clipboard access in extension Settings (gated in background.js).
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.dshClipboard !== true) return false
+  if (sender?.id !== chrome.runtime.id || sender.tab !== undefined) return false
   ;(async () => {
     try {
       if (message.action === 'read') {

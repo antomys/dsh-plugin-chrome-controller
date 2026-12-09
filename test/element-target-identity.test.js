@@ -4,7 +4,10 @@ import { describe, it } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
 import { normalizeText, selectElementTarget, validateTargetDeclaration } from '../extension/element-target.js'
 import { SENSITIVE_QUERY_KEY } from '../extension/evaluation-sanitize.js'
-import { DOMAIN_FILTER_KEY, compileDomainFilter } from '../extension/origin.js'
+import {
+  DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
+  isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isDshAuthCookieName, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
+} from '../extension/origin.js'
 
 // Click, hover, and scroll by XPath or text must act on the element that was
 // selected, not on whatever sits at its position later. These tests run the
@@ -211,11 +214,18 @@ async function workerFor(page, options = {}) {
   const chrome = fakeChrome(page, options)
   const context = createContext({
     SENSITIVE_QUERY_KEY, normalizeText, selectElementTarget, validateTargetDeclaration,
-    AbortController, AbortSignal, URL, performance, setTimeout, clearTimeout, DOMAIN_FILTER_KEY, compileDomainFilter,
+    AbortController, AbortSignal, URL, performance, setTimeout, clearTimeout,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
+    isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isDshAuthCookieName, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
     Date: options.clockSkewMs ? class extends Date { static now() { return base + (skew += options.clockSkewMs) } } : Date,
     chrome: {
       storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
       tabs: { async get() { return { id: 42, url: 'https://shop.test/' } }, async sendMessage() { throw new Error('no overlay') } },
+      webNavigation: {
+        onCommitted: { addListener() {}, removeListener() {} },
+        onHistoryStateUpdated: { addListener() {}, removeListener() {} },
+        onReferenceFragmentUpdated: { addListener() {}, removeListener() {} },
+      },
       // The cursor overlay animates before the real pointer moves; tests use
       // that moment to change the page while the pointer is on its way.
       scripting: { async executeScript() { chrome.onCursor?.(); throw new Error('no overlay') } },
