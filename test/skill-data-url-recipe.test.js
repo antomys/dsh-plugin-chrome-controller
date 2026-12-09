@@ -8,12 +8,27 @@ import { describe, it } from 'node:test'
 // expression, as written in the skill, and compare its bytes with Node's own
 // Fetch-standard data: URL decoder.
 const skillText = await readFile(new URL('../skills/chrome-browser/SKILL.md', import.meta.url), 'utf8')
-// Normalize CRLF so the fenced-block regex below works on a Windows checkout.
-const skill = skillText.replace(/\r\n/gu, '\n')
-const section = skill.slice(skill.indexOf('If the page gives you a `data:` URL'))
-const recipe = JSON.parse(/```json\n(.*)\n```/u.exec(section)[1]).expression
+
+// Normalize CRLF so the fenced-block regex works on a Windows checkout, then
+// read the documented recipe.
+function extractRecipe(text) {
+  const skill = text.replace(/\r\n/gu, '\n')
+  const section = skill.slice(skill.indexOf('If the page gives you a `data:` URL'))
+  return JSON.parse(/```json\n(.*)\n```/u.exec(section)[1]).expression
+}
+
+const recipe = extractRecipe(skillText)
 assert.match(recipe, /\('a\[download\]', 'href'\)$/u, 'the documented call ends with its selector and attribute arguments')
 const recipeFunction = recipe.slice(0, recipe.lastIndexOf('(')).replace(/^\(|\)$/gu, '')
+
+describe('the documented recipe extraction', () => {
+  it('reads a CRLF checkout the same as an LF one', () => {
+    // Regression pin: without the CRLF normalization this extraction returns
+    // null on a Windows checkout, which is how the suite failed before.
+    const crlfText = skillText.replace(/\r\n/gu, '\n').replace(/\n/gu, '\r\n')
+    assert.equal(extractRecipe(crlfText), recipe)
+  })
+})
 
 /** Evaluate the documented recipe against one element holding `value` in `attribute`. */
 function runRecipe({ selector = '#file', attribute = 'href', value }) {

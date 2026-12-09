@@ -6,7 +6,7 @@ import { SENSITIVE_QUERY_KEY } from '../extension/evaluation-sanitize.js'
 import { DOMAIN_FILTER_KEY, compileDomainFilter } from '../extension/origin.js'
 import { NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage } from '../extension/tab-load.js'
 import { apply } from '../lib/index.js'
-import { call, fakePluginContext, pairAndAnswer } from './helpers/plugin-harness.js'
+import { PAIRING_KEY, call, fakePluginContext, pairAndAnswer } from './helpers/plugin-harness.js'
 
 // The service worker registers Chrome listeners at load, so it cannot be
 // imported here. waitForTabLoad only needs chrome.tabs, timers, and
@@ -217,6 +217,25 @@ describe('dsh_browser_tabs open', () => {
     for (const dispose of context?.disposers ?? []) await dispose?.()
   })
 
+  /** Pair a fake extension, start an open, and deliver its command to the extension. */
+  async function deliverOpen(signal) {
+    const pairingCode = (await context.credentials.readRecord(PAIRING_KEY)).key
+    const { pairToken } = await call(context, 'authorize', { pairingCode })
+    const { sessionToken } = await call(context, 'connect', { pairToken })
+    const pending = context.registered.get('dsh_browser_tabs').execute(
+      { action: 'open', url: 'https://example.com/' },
+      { ...exec(), signal },
+    )
+    // Observe the outcome immediately so a failure before the abort is not an
+    // unhandled rejection.
+    const outcome = pending.then(() => undefined, failure => failure)
+    await tick()
+    // One poll returns the queued command; a waiting poll is handed it directly.
+    const { commands } = await call(context, 'poll', { sessionToken })
+    assert.equal(commands.length, 1, 'the open reached the extension')
+    return { sessionToken, commands, outcome }
+  }
+
   it('waits for the load by default and passes the default timeout', async () => {
     const answer = await pairAndAnswer(context, () => ({ tabId: 42, url: 'https://example.com/login', title: 'Sign in', loaded: true }))
     const pending = context.registered.get('dsh_browser_tabs').execute({ action: 'open', url: 'https://example.com/dashboard' }, exec())
@@ -295,6 +314,37 @@ describe('dsh_browser_tabs open', () => {
     const pending = context.registered.get('dsh_browser_tabs').execute({ action: 'open', url: 'https://example.com/' }, exec())
     await answer()
     assert.deepEqual({ ...await pending }, { tabId: 44, url: 'chrome-error://chromewebdata/', title: '', loaded: false })
+  })
+
+  it('rejects with the cancellation error, not a tab id, when the caller cancels', async () => {
+    // The plugin drops the extension's later reply once the call is cancelled,
+    // so the shipped error is the cancellation error and never names the tab.
+    // The description tells the model to find the tab with tabs list instead.
+    const controller = new AbortController()
+    const { sessionToken, commands, outcome } = await deliverOpen(controller.signal)
+    controller.abort(new Error('caller cancelled'))
+    const error = await outcome
+    assert.match(error.message, /caller cancelled/u)
+    assert.doesNotMatch(error.message, /tabId/u, 'the shipped error does not name the tab')
+    // A late respond is acknowledged by the bridge, with no request left to finish.
+    assert.deepEqual(await call(context, 'respond', {
+      sessionToken,
+      id: commands[0].id,
+      ok: true,
+      result: { tabId: 42, url: 'https://example.com/', title: '', loaded: false },
+    }), { ok: true })
+  })
+
+  it('reports its own cancellation message when the abort reason is not an Error', async () => {
+    // A plain abort()'s DOMException AbortError is an Error, so the bridge
+    // forwards it. The fallback covers a non-Error reason, which is why this
+    // test aborts with a string.
+    const controller = new AbortController()
+    const { outcome } = await deliverOpen(controller.signal)
+    controller.abort('stop')
+    const error = await outcome
+    assert.match(error.message, /Browser operation cancelled/u)
+    assert.doesNotMatch(error.message, /tabId/u)
   })
 
   it('rejects a stray tabId on list, which would bypass the shared queue', async () => {
@@ -452,6 +502,11 @@ async function tabsOpenWorker(filter, { removeFails = false, createdAs, updateAs
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 const WHITELIST = { mode: 'whitelist', domains: ['example.com'] }
+// Headroom for the two timeout tests, which wait out this bound in real time. A
+// reviewer flagged a loaded runner as a timing risk at 50 ms; the 0 ms tick
+// orders the state setup before any timer callback, so that risk is theoretical,
+// but a generous bound costs about a second in total and removes the question.
+const TIMEOUT_TEST_MS = 500
 
 // Every wait must leave nothing behind, whichever way it ends.
 function assertCleanedUp(worker, abort) {
@@ -461,6 +516,20 @@ function assertCleanedUp(worker, abort) {
 }
 
 describe('extension tabs.open with Site access', () => {
+  it('settles on a new tab that already completed at its landing URL', async () => {
+    // The alreadyOpening branch accepts a committed page even when its URL is
+    // not the requested one, because a new tab's first committed page is the
+    // navigation's result. Without it this waits out the 5 s timeout passed here.
+    const worker = await tabsOpenWorker(WHITELIST, {
+      createdAs: { url: 'https://example.com/landed', status: 'complete', title: 'Landed', pendingUrl: undefined },
+    })
+    const started = Date.now()
+    const result = await worker.open({ url: 'https://example.com/redirect-me', timeoutMs: 5_000 })
+    assert.deepEqual({ ...result }, { tabId: 42, url: 'https://example.com/landed', title: 'Landed', loaded: true })
+    assert.ok(Date.now() - started < 1_000, 'a complete new tab settles without waiting for the timeout')
+    assertCleanedUp(worker)
+  })
+
   it('reports an allowed redirect as loaded with its final URL', async () => {
     const worker = await tabsOpenWorker(WHITELIST)
     const abort = trackedAbort()
@@ -580,10 +649,14 @@ describe('extension tabs.open without Site access', () => {
   it('reports loaded: false with the requested URL when the tab is closed first', async () => {
     const worker = await tabsOpenWorker(undefined)
     const abort = trackedAbort()
+    const started = Date.now()
     const pending = worker.open({ url: 'https://example.com/dashboard', timeoutMs: 20_000 }, abort.signal)
     await tick()
     worker.closeByUser()
     assert.deepEqual({ ...await pending }, { tabId: 42, url: 'https://example.com/dashboard', title: '', loaded: false })
+    // A closed tab is terminal: without the onRemoved handling this settles
+    // only when the 20 s timer fires, so the elapsed check is what pins it.
+    assert.ok(Date.now() - started < 1_000, 'a closed tab settles without waiting for the timeout')
     assertCleanedUp(worker, abort)
   })
 
@@ -604,6 +677,30 @@ describe('extension tabs.open without Site access', () => {
     const result = await worker.open({ url: 'https://example.com/slow', timeoutMs: 30 }, abort.signal)
     assert.deepEqual({ ...result }, { tabId: 42, url: 'https://example.com/slow', title: '', loaded: false })
     assertCleanedUp(worker, abort)
+  })
+
+  it('reports the tab URL at the timeout, which may be a redirect target', async () => {
+    const worker = await tabsOpenWorker(undefined)
+    const pending = worker.open({ url: 'https://example.com/start', timeoutMs: TIMEOUT_TEST_MS })
+    await tick()
+    worker.loading('https://example.com/redirected')
+    const result = await pending
+    assert.equal(result.loaded, false)
+    assert.equal(result.url, 'https://example.com/redirected', 'the timeout reply carries the tab URL, not the requested one')
+    assertCleanedUp(worker)
+  })
+
+  it('reports a chrome-error URL when the tab shows the error document at the timeout', async () => {
+    // The verify cell says the timeout re-read can show Chrome's error document,
+    // so a timeout reply is not guaranteed to carry a non-error URL.
+    const worker = await tabsOpenWorker(undefined)
+    const pending = worker.open({ url: 'https://example.com/start', timeoutMs: TIMEOUT_TEST_MS })
+    await tick()
+    worker.loading('chrome-error://chromewebdata/')
+    const result = await pending
+    assert.equal(result.loaded, false)
+    assert.equal(result.url, 'chrome-error://chromewebdata/', 'the timeout re-read can show the error document')
+    assertCleanedUp(worker)
   })
 
   it('still allows waitForLoad: false, reporting the requested URL and that it did not wait', async () => {
@@ -678,6 +775,24 @@ describe('extension navigate wait', () => {
     const started = Date.now()
     await assert.rejects(worker.run('page.navigate', { tabId: 42, url: 'https://example.com/next' }), /The navigation failed/u)
     assert.ok(Date.now() - started < 1_000, 'the failed navigation settles without waiting for the timeout')
+    assertCleanedUp(worker)
+  })
+
+  it('does not report an older complete page when tabs.update resolves fast', async () => {
+    // A fast read that still shows a different complete page is not the
+    // navigated page; the waiter must keep waiting for the requested URL.
+    const worker = await tabsOpenWorker(undefined, {
+      updateAs: { url: 'https://example.com/old', status: 'complete', title: 'Old' },
+    })
+    worker.seed()
+    const pending = worker.run('page.navigate', { tabId: 42, url: 'https://example.com/next' })
+    let settled = false
+    void pending.then(() => { settled = true }, () => { settled = true })
+    await tick()
+    assert.equal(settled, false, 'a different complete page is not the navigated page')
+    worker.loading('https://example.com/next')
+    worker.land('https://example.com/next', 'Next')
+    assert.equal((await pending).url, 'https://example.com/next')
     assertCleanedUp(worker)
   })
 
@@ -833,6 +948,13 @@ describe('extension committed-page guard', () => {
     assert.deepEqual(fake.counts(), { updated: 0, removed: 0 })
     assert.equal(timers.pendingCount(), 0)
   })
+
+  it('rejects an error document as a committed page on its own', () => {
+    // The predicate's own error-page rule, independent of the waiters that also
+    // check isFailedPage first.
+    assert.equal(isCommittedPage({ url: 'chrome-error://chromewebdata/', status: 'complete' }), false)
+    assert.equal(isCommittedPage({ url: 'https://example.com/', status: 'complete' }), true)
+  })
 })
 
 describe('extension tabs.open from an older plugin', () => {
@@ -929,7 +1051,9 @@ describe('tabs open documentation', () => {
       // surface the model reads first, so it is asserted directly.
       assert.match(tabs, /it rejects waitForLoad: false before creating a tab/u)
       assert.match(tabs, /the tab is closed before it finishes/u)
-      assert.match(tabs, /A tab it had already opened is closed, and when that close fails the error says the tab is still open/u)
+      assert.match(tabs, /A tab it had already opened is closed\. When that close fails the error says the tab is still open, but a cancelled call reports the cancellation error instead, so treat the tab as possibly still open/u)
+      assert.match(tabs, /a cancelled open leaves the tab open and rejects with a cancellation error, so use tabs list to find it/u)
+      assert.doesNotMatch(tabs, /names its tabId in the error/u, 'the cancellation error does not name the tab')
       assert.match(tabs, /When Chrome keeps the requested URL on a failed load, that failure cannot be detected and open returns loaded: true carrying the URL/u)
       assert.doesNotMatch(tabs, /it then closes the tab it opened/u, 'the overbroad close claim is gone from the description')
       assert.doesNotMatch(tabs, /a failed navigation is reported as a load failure/u, 'the overbroad tabs failure claim is gone')
@@ -958,9 +1082,17 @@ describe('tabs open documentation', () => {
       assert.match(tabsRow, /the load fails with Chrome showing its error document/u)
       assert.match(tabsRow, /rejects `waitForLoad: false` before creating a tab/u)
       assert.match(tabsRow, /the tab is closed before it finishes/u)
-      assert.match(tabsRow, /A tab it had already opened is closed, and when that close fails the error says the tab is still open/u)
+      assert.match(tabsRow, /A tab it had already opened is closed\. When that close fails the error says the tab is still open, but a cancelled call reports the cancellation error instead, so treat the tab as possibly still open/u)
+      assert.match(tabsRow, /a cancelled `open` leaves the tab open and rejects with a cancellation error, so use `tabs list` to find it/u)
+      assert.doesNotMatch(tabsRow, /names its `tabId` in the error/u, 'the skill does not claim the tab is named')
       assert.match(tabsRow, /When Chrome keeps the requested URL on a failed load, `open` returns `loaded: true` carrying that URL/u)
       assert.match(tabsRow, /A failed load returns `loaded: false` with the `chrome-error` URL when Chrome exposes it/u)
+      assert.match(tabsRow, /Without Site access, a timeout returns `loaded: false` with whatever URL the tab shows then, which may be a redirect target, or the requested URL when it shows none/u)
+      assert.match(tabsRow, /a closed tab returns the requested URL/u, 'the skill separates a closed tab from a timeout URL')
+      assert.match(tabsRow, /That re-read can also show Chrome's error document, so use `loaded: false` as the signal that the load did not finish/u)
+      assert.match(tabsRow, /With Site access enabled both cases reject instead of returning/u, 'the skill qualifies the timeout and closed tab by mode')
+      assert.doesNotMatch(tabsRow, /only the failed load carries/u, 'the how-to cell does not make the false exclusive claim')
+      assert.match(tabsRow, /the reply URL differs by cause, as the verify column notes/u, 'the how-to cell points at the verify column for the URL')
       assert.match(tabsRow, /when Chrome keeps the requested URL the reply can look loaded/u)
       assert.match(tabsRow, /closing the tab it had opened or saying that the tab is still open when that close fails/u)
       assert.doesNotMatch(tabsRow, /it then closes the tab it opened/u, 'the overbroad close claim is gone')
