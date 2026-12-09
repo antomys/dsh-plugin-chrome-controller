@@ -4,7 +4,7 @@ import { describe, it } from 'node:test'
 import {
   CAPTURE_MIME_POLICY, isRejectedMimeType, matchesAccept, requireAcceptList, selectDownloadCandidate,
 } from '../extension/download-capture.js'
-import { compileDomainFilter, isAllowedExtensionUrl } from '../extension/origin.js'
+import { DEFAULT_DSH_ORIGIN, compileDomainFilter, createDshOriginBlocker, isAllowedExtensionUrl } from '../extension/origin.js'
 
 /** One recorded capture candidate, as the extension's four sources describe it. */
 function candidate(overrides = {}) {
@@ -1888,6 +1888,47 @@ describe('capture download orchestration', () => {
     // only add latency to every ordinary download.
     assert.ok(elapsed < 1_200, 'a claimed download resolves well before the tail (' + String(elapsed) + ' ms)')
     assert.deepEqual(environment.calls.paused, [122])
+  })
+
+  it('reports downloads refused by Site Access or the DSH Web block, cancels only its own, and leaves others alone', async () => {
+    const compiled = compileDomainFilter({ mode: 'whitelist', domains: ['shop.test'] })
+    const policy = { mode: compiled.mode, allows: compiled.allows, isDshOrigin: createDshOriginBlocker(DEFAULT_DSH_ORIGIN) }
+
+    // The click's own download is redirected to DSH Web; another tab's download of a blocked host runs at the same time.
+    const refused = createCaptureEnvironment({
+      click: env => {
+        env.download({ id: 71, tabId: 8, url: 'https://blocked.test/report.pdf', mime: 'application/pdf' })
+        env.tabDownload({ id: 70, url: 'https://shop.test/export.pdf', finalUrl: 'http://127.0.0.1:3080/api/secret', mime: 'application/pdf' })
+      },
+    })
+    const result = await refused.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 150 }, undefined, policy)
+    assert.equal(result.captured, false)
+    assert.equal(result.refusedByPolicy, 1)
+    assert.equal(result.reason, 'the download was refused by Site Access or the DSH Web block')
+    assert.deepEqual(refused.calls.cancelled, [70])
+    assert.deepEqual(refused.calls.erased, [70])
+    assert.deepEqual(refused.calls.paused, [])
+    assert.deepEqual(refused.calls.resumed, [])
+
+    // A capture that still finds an allowed file reports the refusal next to it.
+    const mixed = createCaptureEnvironment({
+      click: env => {
+        env.tabDownload({ id: 72, url: 'https://blocked.test/a.pdf', mime: 'application/pdf' })
+        env.tabDownload({ id: 73, url: 'https://shop.test/b.pdf', mime: 'application/pdf' })
+      },
+    })
+    const captured = await mixed.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 300 }, undefined, policy)
+    assert.equal(captured.captured, true)
+    assert.equal(captured.url, 'https://shop.test/b.pdf')
+    assert.equal(captured.refusedByPolicy, 1)
+    assert.deepEqual(mixed.calls.cancelled, [72])
+    assert.deepEqual(mixed.calls.paused, [73])
+
+    // Nothing refused: no field, and the timeout reason is unchanged.
+    const quiet = createCaptureEnvironment()
+    const timedOut = await quiet.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 50 }, undefined, policy)
+    assert.equal(timedOut.reason, 'no file within 50 ms')
+    assert.equal('refusedByPolicy' in timedOut, false)
   })
 
   it('leaves an unrelated download that arrives during the tail untouched', async () => {

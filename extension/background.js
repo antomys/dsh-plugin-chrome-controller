@@ -2207,6 +2207,10 @@ async function ensureClipboardOffscreen() {
 async function readClipboardFromActiveTab(policy, signal) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
   if (tab?.id === undefined) throw new Error('No active tab to read the clipboard from')
+  // DSH Web is the usual active tab here (the user approves the read there). The
+  // injected function is fixed, takes no arguments and returns only the clipboard
+  // text, so it gives no control over DSH Web; every other tab keeps the guard.
+  if (policy.isDshOrigin(tab.url)) return readClipboardFromTab(tab.id)
   return withDomainTabAccess(tab.id, policy, signal, () => readClipboardFromTab(tab.id))
 }
 
@@ -2711,9 +2715,21 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     case 'tabs.open': {
       const url = httpUrl(params.url)
       requireDomainAccess(policy, url)
-      let tab = await chrome.tabs.create({ url, active: params.active !== false })
-      tab = await navigateTabAndWait(tab.id, url, signal, true)
-      requireTabDomainAccess(policy, tab)
+      const created = await chrome.tabs.create({ url, active: params.active !== false })
+      let tab
+      try {
+        tab = await navigateTabAndWait(created.id, url, signal, true)
+        requireTabDomainAccess(policy, tab)
+      } catch (error) {
+        // The tab exists now: close it if it landed on DSH Web, otherwise name it so it is not orphaned.
+        const latest = await chrome.tabs.get(created.id).catch(() => tab)
+        if (policy.isDshOrigin(latest?.url) || policy.isDshOrigin(latest?.pendingUrl)) {
+          await chrome.tabs.remove(created.id).catch(() => {})
+          throw new Error('Blocked access to the DSH Web origin. DSH Web cannot be controlled through browser tools.')
+        }
+        if (signal?.aborted) throw error
+        throw new Error('Tab ' + String(created.id) + ' was opened, but ' + (error instanceof Error ? error.message : String(error)))
+      }
       return { tabId: tab.id, url: tab.url ?? url, title: tab.title ?? '' }
     }
     case 'tabs.activate': {
@@ -3981,13 +3997,15 @@ async function fetchWorkbookFile(tabId, frameId, policy, signal, expectedOrigin 
     url: validateWopiEndpointUrl(safeWopiSrc + '/contents?access_token=' + encodeURIComponent(wopi.token), policy),
     headers: baseHeaders,
   })
-  let lastStatus = 0
+  let lastFailure = 'failed with status 0'
   for (const attempt of attempts) {
     signal?.throwIfAborted()
     const controller = new AbortController()
     const onAbort = () => controller.abort(signal.reason)
     signal?.addEventListener('abort', onAbort, { once: true })
-    const timer = setTimeout(() => controller.abort(new Error('request timed out')), 8_000)
+    // 8 s until the headers arrive, then 30 s for the body. Only the caller's
+    // abort ends the chain; a timed-out attempt moves on to the next endpoint.
+    let timer = setTimeout(() => controller.abort(new Error('request timed out')), 8_000)
     try {
       let response
       try {
@@ -3998,17 +4016,28 @@ async function fetchWorkbookFile(tabId, frameId, policy, signal, expectedOrigin 
           redirect: 'manual',
           signal: controller.signal,
         })
-      } catch (error) {
-        if (controller.signal.aborted) throw error
+      } catch {
+        signal?.throwIfAborted()
+        if (controller.signal.aborted) lastFailure = 'timed out'
         response = undefined
       }
       if (response === undefined) continue
       if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
         throw new Error('WOPI/ExcelRest request was redirected, which is refused')
       }
-      lastStatus = response.status
+      lastFailure = 'failed with status ' + String(response.status)
       if (!response.ok) continue
-      const bytes = await readResponseBytesCapped(response, MAX_FETCH_FILE_BYTES, controller.signal)
+      clearTimeout(timer)
+      timer = setTimeout(() => controller.abort(new Error('request timed out')), 30_000)
+      let bytes
+      try {
+        bytes = await readResponseBytesCapped(response, MAX_FETCH_FILE_BYTES, controller.signal)
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (!controller.signal.aborted) throw error
+        lastFailure = 'timed out'
+        continue
+      }
       if (attempt.kind === 'text') {
         return { tabId, frameId, kind: 'text', text: new TextDecoder().decode(bytes) }
       }
@@ -4029,7 +4058,7 @@ async function fetchWorkbookFile(tabId, frameId, policy, signal, expectedOrigin 
       signal?.removeEventListener('abort', onAbort)
     }
   }
-  throw new Error('WOPI/ExcelRest request failed with status ' + String(lastStatus))
+  throw new Error('WOPI/ExcelRest request ' + lastFailure)
 }
 
 function requireExpectedOrigin(expectedOrigin, actualUrl) {
@@ -8303,6 +8332,20 @@ async function evaluateInFrame(tabId, frameId, expression, maxChars = DEFAULT_EV
   return { type: typeof value, ...sanitizeEvaluationValue(value, { maxChars }) }
 }
 
+/**
+ * Whether a captured request or response URL must be withheld: it is on the DSH
+ * Web origin or Site Access denies its host. A blob: URL is judged by its inner
+ * origin; data: and other host-less schemes have no host to deny, so they stay.
+ * @param {object} policy - from getDomainFilter.
+ * @param {unknown} url - raw request or response URL.
+ * @returns {boolean} true when the record must not be returned.
+ */
+function networkUrlWithheldByPolicy(policy, url) {
+  if (typeof url !== 'string' || url === '') return false
+  if (policy.isDshOrigin?.(url) === true) return true
+  return isHttpOrBlobHttpUrl(url) && !isAllowedExtensionUrl(policy, url, { allowBlob: true })
+}
+
 async function captureNetwork(params, signal, policy) {
   const activePolicy = policy ?? await getDomainFilter()
   const tabId = requireTabId(params.tabId)
@@ -8708,10 +8751,11 @@ async function captureNetwork(params, signal, policy) {
         }
       }
 
-      const allowedRawRequests = [...requests.values()].filter(request =>
-        isAllowedExtensionUrl(activePolicy, request._rawUrl ?? request.url)
-        && (!(request._rawResponseUrl ?? request.response?.url)
-          || isAllowedExtensionUrl(activePolicy, request._rawResponseUrl ?? request.response.url)))
+      const rawRequests = [...requests.values()]
+      const allowedRawRequests = rawRequests.filter(request =>
+        !networkUrlWithheldByPolicy(activePolicy, request._rawUrl ?? request.url)
+        && !networkUrlWithheldByPolicy(activePolicy, request._rawResponseUrl ?? request.response?.url))
+      const requestsWithheldByPolicy = rawRequests.length - allowedRawRequests.length
       const withheldRequestCount = allowedRawRequests.filter(request => request._sensitiveWithheld === true).length
       const capturedRequests = allowedRawRequests.map(({
         finished, _rawUrl, _rawResponseUrl, _sensitiveWithheld, _hasCrossOriginHop,
@@ -8742,6 +8786,7 @@ async function captureNetwork(params, signal, policy) {
           origins: [...withheldOrigins],
         }
       }
+      if (requestsWithheldByPolicy > 0) result.requestsWithheldByPolicy = requestsWithheldByPolicy
       if (filtered.filteredOut > 0) result.requestsFilteredOut = filtered.filteredOut
       if (cookies !== undefined) {
         result.cookies = cookies
@@ -9239,6 +9284,7 @@ async function closeCaptureDownloadTab(tabId, policy = undefined) {
 function recordCaptureDownloadCandidate(state, candidate) {
   if (typeof candidate?.url === 'string' && candidate.url !== ''
     && state.policy !== undefined && !isAllowedExtensionUrl(state.policy, candidate.url, { allowBlob: true })) {
+    state.refusedByPolicy++
     return
   }
   // One budget for every captured file, so a page that keeps building blobs
@@ -9294,6 +9340,8 @@ function createCaptureDownloadState({ tabId, accept, policy = undefined }) {
     networkBytes: 0,
     // Every captured candidate's bytes, whatever its source.
     capturedBytes: 0,
+    // Candidates Site Access or the DSH Web block refused, reported as refusedByPolicy.
+    refusedByPolicy: 0,
     pendingBodies: new Set(),
     target: undefined,
   }
@@ -9340,6 +9388,7 @@ function createCaptureDownloadState({ tabId, accept, policy = undefined }) {
       if (url === undefined) return
       if (state.policy !== undefined && !isAllowedExtensionUrl(state.policy, url, { allowBlob: true })) {
         state.openedTabs.delete(updatedTabId)
+        state.refusedByPolicy++
         return
       }
       if (state.openedTabs.get(updatedTabId) !== undefined) return
@@ -9455,6 +9504,7 @@ function confirmCaptureTab(state, tabId, popupUrl) {
   state.unconfirmedTabs.delete(tabId)
   if (popupUrl !== undefined && state.policy !== undefined
     && !isAllowedExtensionUrl(state.policy, popupUrl, { allowBlob: true })) {
+    state.refusedByPolicy++
     return
   }
   if (!state.openedTabs.has(tabId)) state.openedTabs.set(tabId, undefined)
@@ -9476,14 +9526,6 @@ function confirmCaptureTab(state, tabId, popupUrl) {
 function claimCaptureDownload(state, item) {
   const url = captureCandidateUrl(item.finalUrl || item.url)
   if (url === undefined) return
-  if (state.policy !== undefined) {
-    for (const candidate of [item.url, item.finalUrl]) {
-      if (typeof candidate === 'string' && candidate !== ''
-        && !isAllowedExtensionUrl(state.policy, candidate, { allowBlob: true })) {
-        return
-      }
-    }
-  }
   const contentType = typeof item.mime === 'string' ? item.mime : ''
   const suggestedFileName = captureSuggestedFileName(item.filename)
   // Chrome names a blob: download from the anchor's download attribute and a
@@ -9494,6 +9536,14 @@ function claimCaptureDownload(state, item) {
   // be saved from its URL: leave it to Chrome instead of pausing it for nothing.
   if (Number.isSafeInteger(item.fileSize) && item.fileSize > MAX_FETCH_FILE_BYTES) return
   if (state.ownedDownloads.has(item.id)) return
+  // This item would be claimed for the capture, so a refusal is this capture's
+  // to clean up: cancel it (or remove its file) instead of letting Chrome keep it.
+  if (state.policy !== undefined && [item.url, item.finalUrl].some(candidate => typeof candidate === 'string'
+    && candidate !== '' && !isAllowedExtensionUrl(state.policy, candidate, { allowBlob: true }))) {
+    state.refusedByPolicy++
+    state.pendingPauses.add(discardChromeDownload(item.id))
+    return
+  }
   const fileSize = Number.isSafeInteger(item.fileSize) && item.fileSize > 0 ? item.fileSize : undefined
   const entry = {
     urls: [item.url, item.finalUrl].map(captureClaimKey).filter(value => value !== undefined),
@@ -9984,6 +10034,7 @@ async function collectCaptureDownloadTabs(state) {
     if (url === undefined) continue
     if (state.policy !== undefined && !isAllowedExtensionUrl(state.policy, url, { allowBlob: true })) {
       state.openedTabs.delete(openedTabId)
+      state.refusedByPolicy++
       continue
     }
     state.openedTabs.set(openedTabId, { url })
@@ -10112,7 +10163,9 @@ async function captureDownload(params, signal, policy = undefined) {
         if (remaining <= 0) {
           result = {
             captured: false,
-            reason: 'no file within ' + String(timeoutMs) + ' ms',
+            reason: state.refusedByPolicy > 0
+              ? 'the download was refused by Site Access or the DSH Web block'
+              : 'no file within ' + String(timeoutMs) + ' ms',
             navigated: state.navigated,
             clicked: true,
           }
@@ -10120,6 +10173,7 @@ async function captureDownload(params, signal, policy = undefined) {
         }
         await delay(Math.min(CAPTURE_DOWNLOAD_POLL_MS, remaining), signal ?? new AbortController().signal)
       }
+      if (state.refusedByPolicy > 0) result.refusedByPolicy = state.refusedByPolicy
     } catch (error) {
       // An abort during the tail leaves `result` set to a file the caller will
       // never receive: without this the paused download would wait for the
@@ -10942,50 +10996,55 @@ function formatBlockedDownloadError(blocked) {
 
 async function enforceOwnedDownloadPolicy(item, policy = undefined) {
   if (!isRecord(item) || !Number.isSafeInteger(item.id)) return undefined
-  const activePolicy = policy ?? await getDomainFilter()
-  const candidates = [item.finalUrl, item.url].filter(value => typeof value === 'string' && value !== '')
-  for (const targetUrl of candidates) {
-    if (isAllowedExtensionUrl(activePolicy, targetUrl)) continue
-    let reason = 'Download redirected to a disallowed URL.'
+  let reason
+  try {
+    const activePolicy = policy ?? await getDomainFilter()
+    const candidates = [item.finalUrl, item.url].filter(value => typeof value === 'string' && value !== '')
+    const deniedUrl = candidates.find(targetUrl => !isAllowedExtensionUrl(activePolicy, targetUrl))
+    if (deniedUrl === undefined) return undefined
+    reason = 'Download redirected to a disallowed URL.'
     try {
-      requireDomainAccess(activePolicy, targetUrl)
+      requireDomainAccess(activePolicy, deniedUrl)
     } catch (error) {
       reason = error instanceof Error ? error.message : String(error)
     }
-    let cleanupFailed = false
-    try {
-      await chrome.downloads.cancel(item.id)
-    } catch {
-      // Cancel fails when Chrome already finished writing the file.
-    }
-    let finalState = item.state
-    if (finalState !== 'complete') {
-      try {
-        const [latest] = await chrome.downloads.search({ id: item.id })
-        if (latest?.state === 'complete') finalState = 'complete'
-      } catch {}
-    }
-    if (finalState === 'complete') {
-      try {
-        await chrome.downloads.removeFile(item.id)
-      } catch {
-        cleanupFailed = true
-      }
-    }
-    try {
-      await chrome.downloads.erase({ id: item.id })
-    } catch {}
-    await loadDownloadOwnership()
-    ownedDownloadIds.delete(item.id)
-    if (blockedDownloads.size >= MAX_OWNED_DOWNLOADS) {
-      blockedDownloads.delete(blockedDownloads.keys().next().value)
-    }
-    const blocked = { reason, cleanupFailed }
-    blockedDownloads.set(item.id, blocked)
-    await persistDownloadOwnership()
-    return blocked
+  } catch (error) {
+    // Fail closed: a download this extension owns is not kept when its URL cannot be checked.
+    reason = 'Download cancelled because the browser access policy could not be checked: '
+      + (error instanceof Error ? error.message : String(error))
   }
-  return undefined
+  let cleanupFailed = false
+  try {
+    await chrome.downloads.cancel(item.id)
+  } catch {
+    // Cancel fails when Chrome already finished writing the file.
+  }
+  let finalState = item.state
+  if (finalState !== 'complete') {
+    try {
+      const [latest] = await chrome.downloads.search({ id: item.id })
+      if (latest?.state === 'complete') finalState = 'complete'
+    } catch {}
+  }
+  if (finalState === 'complete') {
+    try {
+      await chrome.downloads.removeFile(item.id)
+    } catch {
+      cleanupFailed = true
+    }
+  }
+  try {
+    await chrome.downloads.erase({ id: item.id })
+  } catch {}
+  await loadDownloadOwnership()
+  ownedDownloadIds.delete(item.id)
+  if (blockedDownloads.size >= MAX_OWNED_DOWNLOADS) {
+    blockedDownloads.delete(blockedDownloads.keys().next().value)
+  }
+  const blocked = { reason, cleanupFailed }
+  blockedDownloads.set(item.id, blocked)
+  await persistDownloadOwnership()
+  return blocked
 }
 
 async function handleOwnedDownloadChanged(delta) {
@@ -11051,8 +11110,7 @@ async function getDownloadStatus(downloadId, policy) {
   const matches = await chrome.downloads.search({ id: downloadId })
   const item = matches[0]
   if (!item) throw new Error('No Chrome download matches that id')
-  const activePolicy = policy ?? await getDomainFilter()
-  const blocked = await enforceOwnedDownloadPolicy(item, activePolicy)
+  const blocked = await enforceOwnedDownloadPolicy(item, policy)
   if (blocked !== undefined) throw formatBlockedDownloadError(blocked)
   const finalUrlVerified = typeof item.finalUrl === 'string' && item.finalUrl !== ''
   if (item.state === 'complete' && !finalUrlVerified && (typeof item.url !== 'string' || item.url === '')) {

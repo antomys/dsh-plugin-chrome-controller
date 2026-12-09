@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { afterEach, describe, it } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
-import { SENSITIVE_EXACT_QUERY_KEY, SENSITIVE_QUERY_KEY, redactSensitiveText, sanitizeEvaluationValue } from '../extension/evaluation-sanitize.js'
+import { SENSITIVE_EXACT_QUERY_KEY, SENSITIVE_QUERY_KEY, elideDataUrl, redactSensitiveText, sanitizeEvaluationValue } from '../extension/evaluation-sanitize.js'
 import { CAPTURE_MIME_POLICY, matchesAccept, requireAcceptList, selectDownloadCandidate } from '../extension/download-capture.js'
 import { normalizeText, selectElementTarget, validateTargetDeclaration } from '../extension/element-target.js'
 import {
@@ -36,6 +36,9 @@ async function loadBackgroundHarness({
   sessionStore = new Map(),
   sessionGetDelayMs = 0,
   runStartupTail = false,
+  localValues = {},
+  timerScale = 1,
+  tabCreateImpl,
 } = {}) {
   const source = await (await import('node:fs/promises')).readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
   const body = source.slice(0, source.indexOf('chrome.runtime.onInstalled.addListener'))
@@ -65,7 +68,7 @@ async function loadBackgroundHarness({
   const activatedTabs = []
   const scriptingCalls = []
   const debuggerAttachCalls = []
-  const localStore = new Map()
+  const localStore = new Map(Object.entries(localValues))
 
   const makeListenerSet = list => ({
     addListener(fn) { list.push(fn) },
@@ -76,14 +79,15 @@ async function loadBackgroundHarness({
   })
 
   const context = createContext({
-    SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText, sanitizeEvaluationValue,
+    SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, elideDataUrl, redactSensitiveText, sanitizeEvaluationValue,
     CAPTURE_MIME_POLICY, matchesAccept, requireAcceptList, selectDownloadCandidate,
     normalizeText, selectElementTarget, validateTargetDeclaration,
     DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker, isDshAuthCookieName,
     isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
     PAGE_ERROR_PREFIX,
     AbortController, AbortSignal, URL, TextEncoder, TextDecoder, ReadableStream, Headers, Response,
-    crypto, performance, setTimeout, clearTimeout,
+    crypto, performance, clearTimeout,
+    setTimeout: timerScale === 1 ? setTimeout : (fn, ms, ...args) => setTimeout(fn, (ms ?? 0) * timerScale, ...args),
     btoa, atob, fetch: fetchImpl ?? (async () => new Response('ok')),
     self: { location: { origin: 'chrome-extension://' + 'a'.repeat(32) } },
     chrome: {
@@ -129,7 +133,10 @@ async function loadBackgroundHarness({
           if (!tab) throw new Error('No tab ' + String(id))
           return tab
         },
-        async create({ url }) { return { id: 99, url, status: 'complete' } },
+        async create(props) {
+          if (tabCreateImpl) return tabCreateImpl(props, tabMap)
+          return { id: 99, url: props.url, status: 'complete' }
+        },
         async update(id, props) {
           const tab = tabMap.get(id)
           if (props?.active) activatedTabs.push(id)
@@ -250,6 +257,29 @@ describe('DSH origin hard-deny, scheme allowlist & tab lifecycle checks', () => 
     }
   })
 
+  it('blocks DSH hosts with a trailing dot on either side', () => {
+    const blocker = createDshOriginBlocker('https://dsh.example.com', ['Foo.Example.com', 'dsh.example.com:8443'])
+    for (const blocked of [
+      'https://dsh.example.com/',
+      'https://dsh.example.com./',
+      'https://DSH.example.com.:443/api',
+      'https://foo.example.com./',
+      'http://dsh.example.com.:8443/',
+      'blob:https://dsh.example.com./uuid',
+    ]) {
+      assert.equal(blocker(blocked), true, blocked)
+    }
+    for (const allowed of ['https://dsh.example.com:9443/', 'https://dsh.example.com.evil.test/', 'https://example.com./']) {
+      assert.equal(blocker(allowed), false, allowed)
+    }
+
+    const dotted = createDshOriginBlocker('https://dsh.example.com.', ['foo.example.com.', 'proxy.example.com.:8443'])
+    for (const blocked of ['https://dsh.example.com/', 'https://dsh.example.com./', 'https://foo.example.com/', 'https://proxy.example.com:8443/', 'https://proxy.example.com.:8443/']) {
+      assert.equal(dotted(blocked), true, blocked)
+    }
+    assert.equal(dotted('https://proxy.example.com:9443/'), false)
+  })
+
   it('hides DSH Web and non-HTTP(S) tabs and blocks debugger/scripting/activate/close even when filter is off', async () => {
     const { api, debuggerAttachCalls, removedTabs, activatedTabs } = await loadBackgroundHarness({
       trustedHosts: [TRUSTED_HOST],
@@ -285,6 +315,67 @@ describe('DSH origin hard-deny, scheme allowlist & tab lifecycle checks', () => 
     assert.equal(debuggerAttachCalls.length, 0)
     assert.deepEqual(removedTabs, [])
     assert.deepEqual(activatedTabs, [])
+  })
+
+  it('reads the clipboard with DSH Web as the active tab in every filter mode while other tools stay blocked there', async () => {
+    const localValues = { dshBrowserClipboardSettings: { enabled: true, acknowledged: true } }
+    const clipboard = { text: 'copied text', hasFocus: true, usedFallback: false }
+    for (const domainFilter of [{ mode: 'off', domains: [] }, { mode: 'whitelist', domains: ['shop.test'] }]) {
+      const harness = await loadBackgroundHarness({
+        domainFilter, localValues, wopiPayload: clipboard,
+        tabs: [{ id: 2, url: 'http://127.0.0.1:3080/', active: true }, { id: 1, url: 'https://shop.test/' }],
+      })
+      const read = await harness.api.executeBrowserOperationNow('page.clipboardRead', {})
+      assert.equal(read.text, 'copied text', domainFilter.mode)
+      assert.deepEqual(harness.scriptingCalls.map(call => call.target.tabId), [2])
+    }
+
+    const denied = await loadBackgroundHarness({
+      domainFilter: { mode: 'whitelist', domains: ['shop.test'] }, localValues, wopiPayload: clipboard,
+      tabs: [{ id: 5, url: 'https://blocked.test/', active: true }],
+    })
+    await assert.rejects(denied.api.executeBrowserOperationNow('page.clipboardRead', {}), /domain filter/u)
+    assert.equal(denied.scriptingCalls.length, 0)
+
+    const off = await loadBackgroundHarness({ localValues, tabs: [{ id: 2, url: 'http://127.0.0.1:3080/', active: true }] })
+    for (const [method, params] of [
+      ['page.evaluate', { tabId: 2, expression: '1' }],
+      ['page.click', { tabId: 2, x: 1, y: 1 }],
+      ['page.uploadFiles', { tabId: 2, selector: 'input', paths: ['/tmp/a.txt'] }],
+    ]) {
+      await assert.rejects(off.api.executeBrowserOperationNow(method, params), /Blocked access to the DSH Web origin/u, method)
+    }
+    assert.equal(off.debuggerAttachCalls.length, 0)
+    assert.equal(off.scriptingCalls.length, 0)
+  })
+
+  it('tabs.open closes a new tab that ended on DSH Web and names the tab it leaves open on other failures', async () => {
+    const openWith = (landed, timerScale = 1) => loadBackgroundHarness({
+      timerScale,
+      tabCreateImpl: ({ url }, tabMap) => {
+        const tab = { id: 99, url, status: 'loading', ...landed }
+        tabMap.set(99, tab)
+        return { id: 99, url, status: 'loading' }
+      },
+    })
+
+    const ok = await openWith({ url: 'https://shop.test/landing', status: 'complete' })
+    assert.equal((await ok.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' })).tabId, 99)
+
+    const dsh = await openWith({ url: 'http://127.0.0.1:3080/', status: 'complete' })
+    await assert.rejects(dsh.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/redirect' }), error => {
+      assert.equal(error.message, 'Blocked access to the DSH Web origin. DSH Web cannot be controlled through browser tools.')
+      return true
+    })
+    assert.deepEqual(dsh.removedTabs, [99])
+
+    const blank = await openWith({ url: 'about:blank', status: 'complete' })
+    await assert.rejects(blank.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }), /^Error: Tab 99 was opened, but Only HTTP and HTTPS pages/u)
+    assert.deepEqual(blank.removedTabs, [])
+
+    const slow = await openWith({ status: 'loading' }, 0.001)
+    await assert.rejects(slow.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }), /^Error: Tab 99 was opened, but Navigation did not finish before timeout/u)
+    assert.deepEqual(slow.removedTabs, [])
   })
 
   it('blocks DSH Web URLs in plugin tools before contacting the extension', async () => {
@@ -377,6 +468,64 @@ describe('page.workbookFile, dsh_browser_workbook_file & dsh_browser_workbook_va
       stallHarness.api.fetchWorkbookFile(1, 5, await stallHarness.api.getDomainFilter(), stallController.signal),
       /request timed out/u,
     )
+  })
+
+  it('moves past a stalled WOPI endpoint, gives the body its own budget, and still honours a caller abort', async () => {
+    const excelUrl = 'https://excel.officeapps.live.com/x/_layouts/xlviewerinternal.aspx?id=1'
+    const workbookHarness = (fetchImpl, timerScale = 1) => loadBackgroundHarness({
+      frames: new Map([['1:5', { url: excelUrl }]]),
+      wopiPayload: { wopisrc: 'https://contoso.sharepoint.com/wopi/files/1', token: 'tok' },
+      fetchImpl,
+      timerScale,
+    })
+    const hang = init => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })
+    })
+    // 1/100 scale: headers budget 8 s -> 80 ms, body budget 30 s -> 300 ms.
+    const scale = 0.01
+
+    const stalledUrls = []
+    const stalled = await workbookHarness(async (url, init) => {
+      stalledUrls.push(url)
+      if (stalledUrls.length === 1) return hang(init)
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200 })
+    }, scale)
+    const fallback = await stalled.api.fetchWorkbookFile(1, 5, await stalled.api.getDomainFilter())
+    assert.equal(stalledUrls.length, 2)
+    assert.match(stalledUrls[1], /\/contents\?access_token=/u)
+    assert.equal(fallback.kind, 'file')
+    assert.equal(fallback.bytes, 3)
+    assert.equal(fallback.base64, 'AQID')
+
+    // A body slower than the headers budget but inside its own budget is read in full.
+    const slowBody = await workbookHarness(async () => new Response(new ReadableStream({
+      start(controller) {
+        setTimeout(() => { controller.enqueue(new Uint8Array([7])); controller.close() }, 150)
+      },
+    }), { status: 200 }), scale)
+    const slow = await slowBody.api.fetchWorkbookFile(1, 5, await slowBody.api.getDomainFilter())
+    assert.equal(slow.base64, 'Bw==')
+
+    // A body that never ends is still cut off.
+    let endlessCalls = 0
+    const endless = await workbookHarness(async () => {
+      endlessCalls++
+      return new Response(new ReadableStream({ start() {} }), { status: 200 })
+    }, scale)
+    const endlessStarted = Date.now()
+    await assert.rejects(endless.api.fetchWorkbookFile(1, 5, await endless.api.getDomainFilter()), /timed out/u)
+    assert.equal(endlessCalls, 2)
+    assert.ok(Date.now() - endlessStarted < 5_000)
+
+    // The caller's abort ends the whole chain promptly (real 8 s budget here).
+    let abortCalls = 0
+    const aborting = await workbookHarness(async (_url, init) => { abortCalls++; return hang(init) })
+    const caller = new AbortController()
+    setTimeout(() => caller.abort(new Error('caller gave up')), 20)
+    const abortStarted = Date.now()
+    await assert.rejects(aborting.api.fetchWorkbookFile(1, 5, await aborting.api.getDomainFilter(), caller.signal), /caller gave up/u)
+    assert.equal(abortCalls, 1)
+    assert.ok(Date.now() - abortStarted < 1_000)
   })
 
   it('requires approval on workbook_file, validates content across .xlsx/.xls/.csv while keeping return shape, and rejects HTML/empty/non-workbook', async () => {
@@ -784,6 +933,59 @@ describe('Network sensitive-data origin scoping & DSH cookie scoping (Blocking #
   })
 })
 
+describe('Network capture policy withholding', () => {
+  const SHOP_URLS = ['https://shop.test/a', 'data:image/png;base64,AAAA', 'https://cdn.other.test/lib.js', 'blob:https://shop.test/uuid']
+  const DSH_URL = 'http://127.0.0.1:3080/api/sessions'
+
+  async function captureUrls(urls, domainFilter) {
+    const harness = await loadBackgroundHarness({
+      domainFilter,
+      tabs: [{ id: 1, url: 'https://shop.test/' }],
+      debuggerCommandImpl: async (_target, method) => {
+        if (method === 'Runtime.evaluate') return { result: { value: { width: 800, height: 600 } } }
+        if (method === 'Network.enable') {
+          setTimeout(() => {
+            const emit = (m, p) => { for (const fn of harness.debuggerEventListeners) fn({ tabId: 1 }, m, p) }
+            for (const [index, url] of urls.entries()) {
+              const requestId = 'r' + String(index)
+              emit('Network.requestWillBeSent', { requestId, request: { url, method: 'GET', headers: {} }, type: 'Other', wallTime: 1000 + index })
+              emit('Network.responseReceived', { requestId, response: { url, status: 200, mimeType: 'text/plain', headers: {} } })
+              emit('Network.loadingFinished', { requestId, encodedDataLength: 1 })
+            }
+          }, 5)
+        }
+        return {}
+      },
+    })
+    return harness.api.executeBrowserOperationNow('page.networkCapture', { tabId: 1, durationMs: 40 })
+  }
+  const schemesAndHosts = result => Array.from(result.requests, request => {
+    const url = new URL(request.url)
+    return url.protocol === 'data:' ? 'data:' : url.protocol + (url.protocol === 'blob:' ? new URL(url.origin).host : url.host)
+  })
+
+  it('keeps data: and blob: records with the filter off and withholds only what Site Access or the DSH block refuses', async () => {
+    const off = await captureUrls(SHOP_URLS, { mode: 'off', domains: [] })
+    assert.deepEqual(schemesAndHosts(off), ['https:shop.test', 'data:', 'https:cdn.other.test', 'blob:shop.test'])
+    assert.equal(off.totalRequestCount, 4)
+    assert.match(off.requests[1].url, /^data:image\/png;base64,…\[\d+ chars elided\]$/u)
+    assert.equal('requestsWithheldByPolicy' in off, false)
+
+    const whitelist = await captureUrls(SHOP_URLS, { mode: 'whitelist', domains: ['shop.test'] })
+    assert.deepEqual(schemesAndHosts(whitelist), ['https:shop.test', 'data:', 'blob:shop.test'])
+    assert.equal(whitelist.totalRequestCount, 3)
+    assert.equal(whitelist.requestsWithheldByPolicy, 1)
+    assert.ok(!JSON.stringify(whitelist).includes('cdn.other.test'))
+
+    for (const domainFilter of [{ mode: 'off', domains: [] }, { mode: 'whitelist', domains: ['shop.test'] }]) {
+      const result = await captureUrls([...SHOP_URLS, DSH_URL], domainFilter)
+      assert.equal(result.requestsWithheldByPolicy, domainFilter.mode === 'off' ? 1 : 2, domainFilter.mode)
+      assert.equal(result.totalRequestCount, domainFilter.mode === 'off' ? 4 : 3)
+      assert.ok(!JSON.stringify(result).includes('127.0.0.1:3080'), domainFilter.mode)
+    }
+  })
+})
+
 describe('Blank/srcdoc frame origin inheritance & cross-origin evaluate binding (Blocking #5)', () => {
   it('resolves about:blank and about:srcdoc child frame origins from parent in listFrames and dsh_browser_evaluate', async () => {
     const harness = await loadBackgroundHarness({
@@ -964,6 +1166,76 @@ describe('Download redirect enforcement & MV3 session persistence (Blocking #2, 
     assert.ok(coldWorker.cancelledDownloads.includes(77), 'cold-wakeup redirected owned download must be cancelled')
     assert.ok(coldWorker.erasedDownloads.length >= 1)
     await assert.rejects(coldWorker.api.executeBrowserOperationNow('downloads.status', { downloadId: 77 }), /DSH Web origin/u)
+  })
+
+  it('cancels a redirect that arrives only through a downloads.onChanged finalUrl delta', async () => {
+    let current = { id: 77, state: 'in_progress', url: 'https://shop.test/dl', finalUrl: 'https://shop.test/dl', filename: 'a.pdf', bytesReceived: 1, totalBytes: 9 }
+    const harness = await loadBackgroundHarness({
+      domainFilter: { mode: 'whitelist', domains: ['shop.test'] },
+      downloadSearchImpl: id => id === 77 ? [current] : [],
+    })
+    await harness.api.executeBrowserOperationNow('downloads.start', { url: 'https://shop.test/dl' })
+    current = { ...current, finalUrl: 'http://127.0.0.1:3080/api/secret' }
+    harness.downloadChangedListeners[0]({ id: 77, finalUrl: { previous: 'https://shop.test/dl', current: 'http://127.0.0.1:3080/api/secret' } })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.deepEqual(harness.cancelledDownloads, [77])
+    assert.deepEqual(harness.erasedDownloads.map(query => query.id), [77])
+    assert.deepEqual(harness.removedFiles, [], 'an unfinished download has no file to remove')
+    await assert.rejects(harness.api.executeBrowserOperationNow('downloads.status', { downloadId: 77 }), /DSH Web origin/u)
+    await assert.rejects(harness.api.executeBrowserOperationNow('downloads.cancel', { downloadId: 77 }), /DSH Web origin/u)
+  })
+
+  it('fails closed for owned downloads when the stored filter becomes invalid and leaves other downloads alone', async () => {
+    const dshItem = (id, state) => ({ id, state, url: 'https://shop.test/dl', finalUrl: 'http://127.0.0.1:3080/api/secret', filename: 'secret.json', bytesReceived: 5, totalBytes: 5 })
+
+    // onDeterminingFilename path.
+    const filterA = { mode: 'whitelist', domains: ['shop.test'] }
+    let currentA = { id: 77, state: 'in_progress', url: 'https://shop.test/dl', finalUrl: 'https://shop.test/dl', filename: 'a.pdf', bytesReceived: 1, totalBytes: 5 }
+    const a = await loadBackgroundHarness({ domainFilter: filterA, downloadSearchImpl: id => id === 77 ? [currentA] : id === 88 ? [dshItem(88, 'in_progress')] : [] })
+    await a.api.executeBrowserOperationNow('downloads.start', { url: 'https://shop.test/dl' })
+    filterA.mode = 'not-a-mode'
+    currentA = dshItem(77, 'in_progress')
+    let suggested = false
+    a.downloadDeterminingListeners[0](currentA, () => { suggested = true })
+    a.downloadDeterminingListeners[0](dshItem(88, 'in_progress'), () => {})
+    a.downloadChangedListeners[0]({ id: 88, finalUrl: { current: 'http://127.0.0.1:3080/api/secret' } })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.equal(suggested, true, 'suggest must still be called for the owned download')
+    assert.deepEqual(a.cancelledDownloads, [77])
+    assert.deepEqual(a.erasedDownloads.map(query => query.id), [77])
+    filterA.mode = 'whitelist' // the user saves a valid filter again; the block is still reported
+    await assert.rejects(a.api.executeBrowserOperationNow('downloads.status', { downloadId: 77 }), /access policy could not be checked/u)
+    await assert.rejects(a.api.executeBrowserOperationNow('downloads.cancel', { downloadId: 77 }), /access policy could not be checked/u)
+
+    // onChanged path, with the file already complete: it is removed too.
+    const filterB = { mode: 'whitelist', domains: ['shop.test'] }
+    let currentB = { id: 77, state: 'in_progress', url: 'https://shop.test/dl', finalUrl: 'https://shop.test/dl', filename: 'a.pdf', bytesReceived: 1, totalBytes: 5 }
+    const b = await loadBackgroundHarness({ domainFilter: filterB, downloadSearchImpl: id => id === 77 ? [currentB] : id === 88 ? [dshItem(88, 'complete')] : [] })
+    await b.api.executeBrowserOperationNow('downloads.start', { url: 'https://shop.test/dl' })
+    filterB.domains = ['not a valid rule']
+    currentB = dshItem(77, 'complete')
+    b.downloadChangedListeners[0]({ id: 77, finalUrl: { current: 'http://127.0.0.1:3080/api/secret' } })
+    b.downloadChangedListeners[0]({ id: 88, finalUrl: { current: 'http://127.0.0.1:3080/api/secret' } })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.deepEqual(b.cancelledDownloads, [77])
+    assert.deepEqual(b.removedFiles, [77])
+    assert.deepEqual(b.erasedDownloads.map(query => query.id), [77])
+    filterB.domains = ['shop.test']
+    await assert.rejects(b.api.executeBrowserOperationNow('downloads.status', { downloadId: 77 }), /access policy could not be checked/u)
+
+    // Ownership cannot be loaded: nothing is known to be ours, so nothing is touched.
+    class UnreadableStore extends Map { [Symbol.iterator]() { throw new Error('storage unavailable') } }
+    const c = await loadBackgroundHarness({
+      domainFilter: { mode: 'not-a-mode', domains: [] },
+      sessionStore: new UnreadableStore([['dshOwnedDownloadIds', [77]]]),
+      downloadSearchImpl: id => id === 77 ? [dshItem(77, 'complete')] : [],
+    })
+    c.downloadDeterminingListeners[0](dshItem(77, 'in_progress'), () => {})
+    c.downloadChangedListeners[0]({ id: 77, finalUrl: { current: 'http://127.0.0.1:3080/api/secret' } })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.deepEqual(c.cancelledDownloads, [])
+    assert.deepEqual(c.removedFiles, [])
+    assert.equal(c.erasedDownloads.length, 0)
   })
 
   it('withholds cross-origin redirect-hop Cookie/Set-Cookie when ExtraInfo events arrive out of order and scopes missing expectedOrigin to tab origin', async () => {

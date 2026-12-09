@@ -79,12 +79,13 @@ export function isDshAuthCookieName(name) {
 export function createDshOriginBlocker(dshOrigin, trustedHosts = []) {
   const normalized = normalizeDshOrigin(dshOrigin) ?? DEFAULT_DSH_ORIGIN
   const dshUrl = new URL(normalized)
-  const dshHostname = dshUrl.hostname.toLowerCase()
+  const dshHostname = bareHostname(dshUrl.hostname.toLowerCase())
   const dshPort = effectivePort(dshUrl)
   const dshIsLoopback = isLoopbackHostname(dshHostname)
   const trusted = (Array.isArray(trustedHosts) ? trustedHosts : [])
     .map(parseTrustedHostAuthority)
     .filter(Boolean)
+    .map(item => ({ ...item, hostname: bareHostname(item.hostname) }))
 
   return candidateUrl => {
     if (typeof candidateUrl !== 'string') return false
@@ -96,7 +97,8 @@ export function createDshOriginBlocker(dshOrigin, trustedHosts = []) {
       return false
     }
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
-    const hostname = url.hostname.toLowerCase()
+    // A trailing dot names the same DNS host, so `dsh.example.com.` must not slip past.
+    const hostname = bareHostname(url.hostname.toLowerCase())
     const port = effectivePort(url)
     if (hostname === dshHostname && port === dshPort) return true
     if (dshIsLoopback && (isLoopbackHostname(hostname) || hostname === '0.0.0.0' || hostname === '[::]' || hostname === '[::ffff:0:0]') && port === dshPort) return true

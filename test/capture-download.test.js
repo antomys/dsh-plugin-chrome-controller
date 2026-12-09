@@ -246,6 +246,41 @@ describe('dsh_browser_capture_download', () => {
     await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
   })
 
+  it('passes on how many downloads Site Access or the DSH Web block refused', async () => {
+    context = fakePluginContext({ root, approvals: ['allowed-once', 'allowed-once'] })
+    await apply(context)
+    const refusedAnswer = await answerWithTab(() => ({
+      captured: false,
+      reason: 'the download was refused by Site Access or the DSH Web block',
+      refusedByPolicy: 2,
+      navigated: false,
+      clicked: true,
+    }))
+    const refused = tool().execute({ tabId: 7, selector: '#export' }, exec())
+    await refusedAnswer()
+    await refusedAnswer()
+    assert.deepEqual(await refused, {
+      saved: false,
+      reason: 'the download was refused by Site Access or the DSH Web block',
+      refusedByPolicy: 2,
+      navigated: false,
+      clicked: true,
+    })
+
+    const pdf = Buffer.from('%PDF-1.7 allowed copy')
+    const savedAnswer = await answerWithTab(() => ({
+      captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
+      contentType: 'application/pdf', suggestedFileName: 'allowed.pdf', sourceOrigin: 'https://shop.test',
+      navigated: false, also: [], refusedByPolicy: 1,
+    }))
+    const saved = tool().execute({ tabId: 7, selector: '#export' }, exec())
+    await savedAnswer()
+    await savedAnswer()
+    const result = await saved
+    assert.equal(result.saved, true)
+    assert.equal(result.refusedByPolicy, 1)
+  })
+
   it('keeps the approval rules for a credentialed cross-origin retry', async () => {
     context = fakePluginContext({ root, approvals: ['allowed-once', 'allowed-once'] })
     await apply(context)
