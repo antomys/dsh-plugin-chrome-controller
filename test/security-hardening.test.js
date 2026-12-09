@@ -42,6 +42,7 @@ async function loadBackgroundHarness({
   tabRemoveImpl,
   sessionGetThrows,
   sessionSetThrows,
+  downloadIdImpl,
 } = {}) {
   const source = await (await import('node:fs/promises')).readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
   const body = source.slice(0, source.indexOf('chrome.runtime.onInstalled.addListener'))
@@ -204,7 +205,7 @@ async function loadBackgroundHarness({
         onCreated: makeListenerSet(downloadCreatedListeners),
         onChanged: makeListenerSet(downloadChangedListeners),
         onDeterminingFilename: makeListenerSet(downloadDeterminingListeners),
-        async download(opts) { downloads.push(opts); return 77 },
+        async download(opts) { downloads.push(opts); return downloadIdImpl ? downloadIdImpl(opts) : 77 },
         async cancel(id) { cancelledDownloads.push(id) },
         async pause() {},
         async resume() {},
@@ -1178,8 +1179,8 @@ describe('Download redirect enforcement & MV3 session persistence (Blocking #2, 
     })
     const statusOk = await worker2.api.executeBrowserOperationNow('downloads.status', { downloadId: 77 })
     assert.equal(statusOk.downloadId, 77)
-    await assert.rejects(worker2.api.executeBrowserOperationNow('downloads.status', { downloadId: 999 }), /started by this browser session/u)
-    await assert.rejects(worker2.api.executeBrowserOperationNow('downloads.cancel', { downloadId: 999 }), /started by this browser session/u)
+    await assert.rejects(worker2.api.executeBrowserOperationNow('downloads.status', { downloadId: 999 }), /started by this extension/u)
+    await assert.rejects(worker2.api.executeBrowserOperationNow('downloads.cancel', { downloadId: 999 }), /started by this extension/u)
 
     // Redirect caught by chrome.downloads.onDeterminingFilename cancels, removes file if complete, erases, and blocks later reads.
     currentDownload = { id: 77, state: 'complete', url: 'https://shop.test/dl', finalUrl: 'https://blocked.test/evil.exe', filename: 'evil.exe', bytesReceived: 10, totalBytes: 10 }
@@ -1338,7 +1339,7 @@ describe('Download redirect enforcement & MV3 session persistence (Blocking #2, 
     // The store reads again: ownership comes from it on the next call.
     store.readable = true
     assert.equal((await harness.api.executeBrowserOperationNow('downloads.status', { downloadId: 80 })).downloadId, 80)
-    await assert.rejects(harness.api.executeBrowserOperationNow('downloads.status', { downloadId: 78 }), /started by this browser session/u)
+    await assert.rejects(harness.api.executeBrowserOperationNow('downloads.status', { downloadId: 78 }), /started by this extension/u)
     await assert.rejects(harness.api.executeBrowserOperationNow('downloads.status', { downloadId: 77 }), /DSH Web origin/u)
 
     // An invalid stored filter and an unreadable store together: our own download still fails closed.
@@ -1377,7 +1378,7 @@ describe('Download redirect enforcement & MV3 session persistence (Blocking #2, 
       assert.deepEqual(worker.erasedDownloads.map(query => query.id), [77])
       await assert.rejects(worker.api.executeBrowserOperationNow('downloads.status', { downloadId: 77 }), /DSH Web origin/u)
       await assert.rejects(worker.api.executeBrowserOperationNow('downloads.cancel', { downloadId: 77 }), /DSH Web origin/u)
-      await assert.rejects(worker.api.executeBrowserOperationNow('downloads.status', { downloadId: 78 }), /started by this browser session/u)
+      await assert.rejects(worker.api.executeBrowserOperationNow('downloads.status', { downloadId: 78 }), /started by this extension/u)
     }
 
     // (a) The write fails while downloads.start runs; the worker restarts with writes working.
@@ -1399,41 +1400,99 @@ describe('Download redirect enforcement & MV3 session persistence (Blocking #2, 
     await redirectAndCheck(await loadBackgroundHarness(options(sharedB)))
   })
 
-  it('re-saves ownership and blocked reasons once session storage works again', async () => {
+  it('stores ids and blocked reasons kept in memory with the next successful write after an outage', async () => {
     const DSH_URL = 'http://127.0.0.1:3080/api/secret'
-    let item = { id: 77, state: 'in_progress', url: 'https://shop.test/dl', finalUrl: 'https://shop.test/dl', byExtensionId: 'ext', filename: 'a.pdf', bytesReceived: 1, totalBytes: 5 }
-    const options = store => ({
+    const items = new Map()
+    const options = (store, extra) => ({
       domainFilter: { mode: 'whitelist', domains: ['shop.test'] },
       sessionStore: store,
-      downloadSearchImpl: id => id === 77 ? [item] : [],
+      downloadIdImpl: ({ url }) => Number(new URL(url).searchParams.get('id')),
+      downloadSearchImpl: id => {
+        items.set(id, items.get(id) ?? { id, state: 'in_progress', url: 'https://shop.test/dl?id=' + String(id), finalUrl: 'https://shop.test/dl?id=' + String(id), byExtensionId: 'ext', filename: 'a.pdf', bytesReceived: 1, totalBytes: 5 })
+        return [items.get(id)]
+      },
+      ...extra,
     })
 
-    // A read that throws synchronously is retried on the next call, and the skipped write follows.
+    // Reads throw synchronously: the first start and a redirect block are kept in memory only.
     const shared = new Map()
     let readsFail = true
-    const worker = await loadBackgroundHarness({ ...options(shared), sessionGetThrows: () => readsFail })
-    await worker.api.executeBrowserOperationNow('downloads.start', { url: 'https://shop.test/dl' })
-    item = { ...item, finalUrl: DSH_URL }
-    worker.downloadChangedListeners[0]({ id: 77, finalUrl: { current: DSH_URL } })
+    const reader = await loadBackgroundHarness(options(shared, { sessionGetThrows: () => readsFail }))
+    await reader.api.executeBrowserOperationNow('downloads.start', { url: 'https://shop.test/dl?id=77' })
+    items.set(77, { ...items.get(77), finalUrl: DSH_URL })
+    reader.downloadChangedListeners[0]({ id: 77, finalUrl: { current: DSH_URL } })
     await new Promise(resolve => setTimeout(resolve, 25))
-    assert.deepEqual(worker.cancelledDownloads, [77])
-    assert.equal(shared.has('dshBlockedDownloads'), false)
+    assert.deepEqual(reader.cancelledDownloads, [77])
+    assert.equal(shared.has('dshOwnedDownloadIds'), false)
+    // Reads work again: the failed read is retried and the next write carries everything.
     readsFail = false
-    await assert.rejects(worker.api.executeBrowserOperationNow('downloads.status', { downloadId: 77 }), /DSH Web origin/u)
-    await new Promise(resolve => setTimeout(resolve, 25))
+    await reader.api.executeBrowserOperationNow('downloads.start', { url: 'https://shop.test/dl?id=78' })
+    assert.deepEqual(shared.get('dshOwnedDownloadIds'), [78])
     assert.match(shared.get('dshBlockedDownloads')?.['77']?.reason ?? '', /DSH Web origin/u)
 
-    // A failed write is retried once a later call finds the store working.
+    // Writes fail for the first start; the next start stores both ids.
     const sharedWrite = new Map()
     let writesFail = true
-    const writer = await loadBackgroundHarness({ ...options(sharedWrite), sessionSetThrows: () => writesFail })
-    item = { ...item, finalUrl: 'https://shop.test/dl' }
-    await writer.api.executeBrowserOperationNow('downloads.start', { url: 'https://shop.test/dl' })
+    const writer = await loadBackgroundHarness(options(sharedWrite, { sessionSetThrows: () => writesFail }))
+    await writer.api.executeBrowserOperationNow('downloads.start', { url: 'https://shop.test/dl?id=80' })
     assert.equal(sharedWrite.has('dshOwnedDownloadIds'), false)
     writesFail = false
-    await writer.api.executeBrowserOperationNow('downloads.status', { downloadId: 77 })
+    await writer.api.executeBrowserOperationNow('downloads.start', { url: 'https://shop.test/dl?id=81' })
+    assert.deepEqual(sharedWrite.get('dshOwnedDownloadIds'), [80, 81])
+  })
+
+  it('lets an item with our byExtensionId past the hydrated early return, and asks for a retry when the owner lookup fails', async () => {
+    const DSH_URL = 'http://127.0.0.1:3080/api/secret'
+    const redirected = (id, byExtensionId) => ({ id, state: 'in_progress', url: 'https://shop.test/dl', finalUrl: DSH_URL, byExtensionId, filename: 'x', bytesReceived: 1, totalBytes: 5 })
+    const harness = await loadBackgroundHarness({
+      domainFilter: { mode: 'whitelist', domains: ['shop.test'] },
+      sessionStore: new Map([['dshOwnedDownloadIds', [5]]]),
+      downloadSearchImpl: id => {
+        if (id === 90) throw new Error('downloads API unavailable')
+        return id === 5 ? [{ id: 5, state: 'complete', url: 'https://shop.test/a', finalUrl: 'https://shop.test/a', filename: 'a', bytesReceived: 1, totalBytes: 1 }] : []
+      },
+    })
+    // Hydrate from a store that does not list 77.
+    assert.equal((await harness.api.executeBrowserOperationNow('downloads.status', { downloadId: 5 })).downloadId, 5)
+    let ours = false
+    let theirs = false
+    harness.downloadDeterminingListeners[0](redirected(77, 'ext'), () => { ours = true })
+    harness.downloadDeterminingListeners[0](redirected(78, 'other-extension'), () => { theirs = true })
     await new Promise(resolve => setTimeout(resolve, 25))
-    assert.deepEqual(sharedWrite.get('dshOwnedDownloadIds'), [77])
+    assert.equal(ours, true, 'suggest is called for our download')
+    assert.deepEqual(harness.cancelledDownloads, [77])
+    assert.deepEqual(harness.erasedDownloads.map(query => query.id), [77])
+    assert.deepEqual(harness.removedFiles, [])
+    assert.equal(theirs, false, 'another extension\'s download returns at once and is left to Chrome')
+
+    // The owner lookup throws: status and cancel ask for a retry rather than saying the download is not ours.
+    await assert.rejects(harness.api.executeBrowserOperationNow('downloads.status', { downloadId: 90 }), /ownership could not be read.*retry/iu)
+    await assert.rejects(harness.api.executeBrowserOperationNow('downloads.cancel', { downloadId: 90 }), /ownership could not be read.*retry/iu)
+    assert.ok(harness.consoleWarnings.some(text => /download 90.*downloads API unavailable/u.test(text)))
+  })
+
+  it('writes once per change while session writes keep failing', async () => {
+    const DSH_URL = 'http://127.0.0.1:3080/api/secret'
+    const items = new Map()
+    let setCalls = 0
+    const harness = await loadBackgroundHarness({
+      domainFilter: { mode: 'whitelist', domains: ['shop.test'] },
+      // Writes always fail; after 50 calls they succeed, so a retry loop ends and is counted here.
+      sessionSetThrows: () => ++setCalls <= 50,
+      downloadIdImpl: ({ url }) => Number(new URL(url).searchParams.get('id')),
+      downloadSearchImpl: id => {
+        items.set(id, items.get(id) ?? { id, state: 'in_progress', url: 'https://shop.test/dl?id=' + String(id), finalUrl: 'https://shop.test/dl?id=' + String(id), byExtensionId: 'ext', filename: 'a.pdf', bytesReceived: 1, totalBytes: 5 })
+        return [items.get(id)]
+      },
+    })
+    await harness.api.executeBrowserOperationNow('downloads.start', { url: 'https://shop.test/dl?id=77' })
+    items.set(77, { ...items.get(77), finalUrl: DSH_URL })
+    harness.downloadChangedListeners[0]({ id: 77, finalUrl: { current: DSH_URL } })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.deepEqual(harness.cancelledDownloads, [77])
+    await harness.api.executeBrowserOperationNow('downloads.start', { url: 'https://shop.test/dl?id=78' })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.equal(setCalls, 3, 'one write for each start and one for the block')
   })
 
   it('withholds cross-origin redirect-hop Cookie/Set-Cookie when ExtraInfo events arrive out of order and scopes missing expectedOrigin to tab origin', async () => {
