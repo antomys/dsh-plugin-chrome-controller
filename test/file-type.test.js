@@ -264,6 +264,7 @@ describe('verifyWorkbookContent', () => {
     assert.throws(() => verifyWorkbookContent({ contentType: 'application/json', data: Buffer.from('{"error":"unauthorized"}\n') }), /structured text/u)
     assert.throws(() => verifyWorkbookContent({ contentType: 'text/csv', data: Buffer.from('{"error":"unauthorized"}\n') }), /structured text/u)
     assert.throws(() => verifyWorkbookContent({ contentType: 'application/xml', data: Buffer.from('<?xml version="1.0"?><error>denied</error>') }), /structured text/u)
+    assert.throws(() => verifyWorkbookContent({ contentType: 'text/plain', data: Buffer.from('Access denied\nPlease sign in\n') }), /plain text/u)
 
     // verifyWorkbookText rejects empty, whitespace-only, and HTML responses while accepting tabular text.
     assert.doesNotThrow(() => verifyWorkbookText('A1\tB1\n1\t2\n'))
@@ -293,6 +294,14 @@ describe('verifyWorkbookContent', () => {
     assert.equal(verifyWorkbookContent({ contentType: octet, data: OLE2 }).fileName, 'workbook.xls')
   })
 
+  it('accepts text served as text/plain only when it reads as a delimited table', () => {
+    const csv = verifyWorkbookContent({ contentType: 'text/plain', data: Buffer.from('date,amount\n2026-11-18,42.00\n2026-11-19,7.50\n') })
+    assert.equal(csv.fileName, 'workbook.csv')
+    assert.equal(csv.kind, 'text')
+    assert.throws(() => verifyWorkbookContent({ contentType: 'text/plain', data: Buffer.from('name\nalice\nbob\n') }), /plain text/u)
+    assert.equal(verifyWorkbookContent({ data: Buffer.from('Access denied\nPlease sign in\n') }).fileName, 'workbook.csv')
+  })
+
   it('refuses HTML, empty and JSON error bodies without claiming a save or a page to re-read', () => {
     const octet = 'application/octet-stream'
     const refusals = [
@@ -303,6 +312,7 @@ describe('verifyWorkbookContent', () => {
       () => verifyWorkbookContent({ contentType: octet, data: Buffer.from('[{"error":"unauthorized"}]') }),
       () => verifyWorkbookContent({ contentType: octet, data: Buffer.from('<Error><Code>AccessDenied</Code></Error>') }),
       () => verifyWorkbookText('<!doctype html><html><title>Sign in</title></html>'),
+      () => verifyWorkbookContent({ contentType: 'text/plain; charset=utf-8', data: Buffer.from('Access denied\nPlease sign in\n') }),
     ]
     for (const refuse of refusals) {
       assert.throws(refuse, error => {
