@@ -4,6 +4,7 @@ import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } fro
 import { normalizeText, selectElementTarget, validateTargetDeclaration } from './element-target.js'
 import { SENSITIVE_QUERY_KEY, elideDataUrl, sanitizeEvaluationValue } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
+import { NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage } from './tab-load.js'
 
 const AUTHORIZE_PATH = '/dsh-browser-extension/authorize'
 const CONNECT_PATH = '/dsh-browser-extension/connect'
@@ -124,7 +125,6 @@ const CURSOR_ARRIVAL_TIMEOUT_MS = 1_500
 const DEBUGGER_VIEWPORT_POLL_MS = 100
 const DEBUGGER_VIEWPORT_STABLE_SAMPLES = 2
 const DEBUGGER_VIEWPORT_MAX_SAMPLES = 10
-const NAVIGATION_TIMEOUT_MS = 25_000
 const MIN_DRAG_DURATION_MS = 100
 const MAX_DRAG_DURATION_MS = 2_000
 const MAX_NETWORK_CAPTURE_MS = 10_000
@@ -2693,12 +2693,57 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     case 'tabs.open': {
       const url = httpUrl(params.url)
       requireDomainAccess(policy, url)
-      let tab = await chrome.tabs.create({ url, active: params.active !== false })
-      if (policy.mode !== 'off') {
-        tab = await navigateTabAndWait(tab.id, url, signal, true)
-        requireTabDomainAccess(policy, tab)
+      const waitForLoad = params.waitForLoad !== false
+      const timeoutMs = Number.isSafeInteger(params.timeoutMs)
+        && params.timeoutMs >= 1 && params.timeoutMs <= NAVIGATION_TIMEOUT_MS
+        ? params.timeoutMs
+        : TABS_OPEN_TIMEOUT_MS
+      // Site access must see where the new tab lands before it is reported, so
+      // it cannot return before the load. Refuse before any tab is created.
+      if (policy.mode !== 'off' && !waitForLoad) {
+        throw new Error('waitForLoad: false is unavailable while Site access is enabled: tabs open must check where the new tab lands. Omit waitForLoad.')
       }
-      return { tabId: tab.id, url: tab.url ?? url, title: tab.title ?? '' }
+      const tab = await chrome.tabs.create({ url, active: params.active !== false })
+      if (policy.mode !== 'off') {
+        // Bounded by the caller's timeout; a timeout or cancellation rejects,
+        // so an unchecked destination is never reported as loaded. Cancellation
+        // closes the tab too: its destination was never checked.
+        let finalTab
+        try {
+          finalTab = await navigateTabAndWait(tab.id, url, signal, true, timeoutMs)
+          requireTabDomainAccess(policy, finalTab)
+        } catch (error) {
+          // A tab whose destination is denied or was never checked must not be
+          // left open on a page the agent cannot see. If closing it fails, say
+          // so: tabs list hides it and tabs close refuses a denied URL, so only
+          // the user can close it.
+          if (await closeTabIfOpen(tab.id)) throw error
+          throw new Error(`${error?.message ?? String(error)}. The tab it opened (tabId ${tab.id}) could not be closed and is still open; ask the user to close it in Chrome.`, { cause: error })
+        }
+        return { tabId: tab.id, url: finalTab.url || url, title: finalTab.title ?? '', loaded: true }
+      }
+      // A tab still loading reports url '', so fall back to the requested URL.
+      if (!waitForLoad) {
+        // No wait happened, so there is no load state to report.
+        return { tabId: tab.id, url: tab.url || url, title: tab.title ?? '', waited: false }
+      }
+      let wait
+      try {
+        wait = await waitForTabLoad(tab.id, timeoutMs, signal)
+      } catch (error) {
+        // Without Site access the tab is left open on cancellation; name it so
+        // the caller can find or close it.
+        throw new Error(`${error?.message ?? String(error)}. The tab it opened (tabId ${tab.id}) is still open.`, { cause: error })
+      }
+      // A completed load reports the tab as it was at completion; a timeout or
+      // removal reports whatever the tab shows now, if it still exists.
+      const finalTab = wait.tab ?? await chrome.tabs.get(tab.id).catch(() => undefined)
+      return {
+        tabId: tab.id,
+        url: finalTab?.url || url,
+        title: finalTab?.title ?? '',
+        loaded: wait.loaded,
+      }
     }
     case 'tabs.activate': {
       const tabId = requireTabId(params.tabId)
@@ -3946,7 +3991,66 @@ function httpUrl(value) {
   return url.href
 }
 
-function navigateTabAndWait(tabId, url, signal, alreadyOpening = false) {
+/**
+ * Wait for one tab to load a committed page, bounded by timeoutMs. A 'complete'
+ * status only counts when the tab shows a committed page (isCommittedPage), so
+ * a new tab's initial blank document is not reported as loaded. Resolves
+ * { loaded: true, tab } with the tab as it was at completion, or
+ * { loaded: false } on timeout or tab removal, so tabs.open can still return
+ * whatever tab state is known. Rejects with the abort reason when signal is
+ * cancelled. Every listener and the timer are removed before it settles.
+ */
+function waitForTabLoad(tabId, timeoutMs, signal) {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted()
+    let settled = false
+    let timer
+    const cleanup = () => {
+      if (timer !== undefined) clearTimeout(timer)
+      chrome.tabs.onUpdated.removeListener(onUpdated)
+      chrome.tabs.onRemoved.removeListener(onRemoved)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const settle = (error, loaded) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (error !== undefined) reject(error)
+      else resolve(loaded)
+    }
+    const loadedAs = tab => settle(undefined, { loaded: true, tab })
+    const notLoaded = () => settle(undefined, { loaded: false })
+    const onAbort = () => settle(signal.reason ?? new Error('Tab load wait cancelled'))
+    const onUpdated = (updatedTabId, changeInfo, tab) => {
+      if (updatedTabId === tabId && changeInfo?.status === 'complete' && isCommittedPage(tab)) loadedAs(tab)
+    }
+    const onRemoved = removedTabId => {
+      if (removedTabId === tabId) notLoaded()
+    }
+    timer = setTimeout(notLoaded, timeoutMs)
+    chrome.tabs.onUpdated.addListener(onUpdated)
+    chrome.tabs.onRemoved.addListener(onRemoved)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    // The tab may already be complete, or gone, when this starts waiting.
+    chrome.tabs.get(tabId).then(tab => {
+      if (tab?.status === 'complete' && isCommittedPage(tab)) loadedAs(tab)
+    }, notLoaded)
+  })
+}
+
+
+// Close a tab and report whether it is gone. A tab already closed counts as
+// gone; a failed remove on a tab that still exists does not.
+async function closeTabIfOpen(tabId) {
+  try {
+    await chrome.tabs.remove(tabId)
+    return true
+  } catch {
+    return chrome.tabs.get(tabId).then(() => false, () => true)
+  }
+}
+
+function navigateTabAndWait(tabId, url, signal, alreadyOpening = false, timeoutMs = NAVIGATION_TIMEOUT_MS) {
   signal?.throwIfAborted()
   return new Promise((resolve, reject) => {
     let sawLoading = false
@@ -3954,6 +4058,7 @@ function navigateTabAndWait(tabId, url, signal, alreadyOpening = false) {
     const cleanup = () => {
       clearTimeout(timer)
       chrome.tabs.onUpdated.removeListener(onUpdated)
+      chrome.tabs.onRemoved.removeListener(onRemoved)
       signal?.removeEventListener('abort', onAbort)
     }
     const finish = (error, tab) => {
@@ -3966,11 +4071,19 @@ function navigateTabAndWait(tabId, url, signal, alreadyOpening = false) {
     const onUpdated = (updatedTabId, changeInfo, tab) => {
       if (updatedTabId !== tabId) return
       if (changeInfo.status === 'loading') sawLoading = true
-      if (changeInfo.status === 'complete' && (sawLoading || alreadyOpening)) finish(undefined, tab)
+      // A new tab can report 'complete' for its initial blank document before
+      // the requested navigation commits; that is not the requested page.
+      if (changeInfo.status === 'complete' && (sawLoading || alreadyOpening) && isCommittedPage(tab)) finish(undefined, tab)
+    }
+    // A closed tab will never finish loading; say so instead of waiting out
+    // the timeout and reporting a misleading timeout error.
+    const onRemoved = removedTabId => {
+      if (removedTabId === tabId) finish(new Error('The tab was closed before the page finished loading'))
     }
     const onAbort = () => finish(signal.reason ?? new Error('Navigation cancelled'))
-    const timer = setTimeout(() => finish(new Error('Navigation did not finish before timeout')), NAVIGATION_TIMEOUT_MS)
+    const timer = setTimeout(() => finish(new Error('Navigation did not finish before timeout')), timeoutMs)
     chrome.tabs.onUpdated.addListener(onUpdated)
+    chrome.tabs.onRemoved.addListener(onRemoved)
     signal?.addEventListener('abort', onAbort, { once: true })
     if (signal?.aborted) {
       onAbort()
@@ -3980,7 +4093,7 @@ function navigateTabAndWait(tabId, url, signal, alreadyOpening = false) {
     navigation.then(tab => {
       // Same-URL updates and fast navigations may already be complete by the
       // time tabs.update resolves, before the loading/complete events are seen.
-      if (tab?.status === 'complete' && (alreadyOpening ? tab.url && !tab.pendingUrl : tab.url === url)) finish(undefined, tab)
+      if (tab?.status === 'complete' && isCommittedPage(tab) && (alreadyOpening || tab.url === url)) finish(undefined, tab)
     }, error => finish(error))
   })
 }
@@ -3997,6 +4110,7 @@ function historyTabAndWait(tabId, action, signal, policy) {
       clearTimeout(timer)
       clearTimeout(settleTimer)
       chrome.tabs.onUpdated.removeListener(onUpdated)
+      chrome.tabs.onRemoved.removeListener(onRemoved)
       signal?.removeEventListener('abort', onAbort)
     }
     const finish = (error, tab) => {
@@ -4017,9 +4131,13 @@ function historyTabAndWait(tabId, action, signal, policy) {
       else if (!sawLoading && changeInfo.url !== undefined && tab.url !== before.url
         && tab.status === 'complete') finish(undefined, tab)
     }
+    const onRemoved = removedTabId => {
+      if (removedTabId === tabId) finish(new Error('The tab was closed before the page finished loading'))
+    }
     const onAbort = () => finish(signal.reason ?? new Error('Navigation cancelled'))
     const timer = setTimeout(() => finish(new Error('Tab navigation did not finish before timeout')), NAVIGATION_TIMEOUT_MS)
     chrome.tabs.onUpdated.addListener(onUpdated)
+    chrome.tabs.onRemoved.addListener(onRemoved)
     signal?.addEventListener('abort', onAbort, { once: true })
     if (signal?.aborted) {
       onAbort()
@@ -10575,4 +10693,3 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 })
 
 void restoreSession()
-
