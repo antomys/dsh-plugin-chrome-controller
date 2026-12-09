@@ -1454,7 +1454,7 @@ describe('Site Access filter, blob:, New Tab, documentId pinning & control body 
     huge.headers = { host: '127.0.0.1:3080', origin: EXTENSION_ORIGIN }
     huge.socket = { remoteAddress: '127.0.0.1' }
     let status
-    const res = { destroyed: false, writeHead(s) { status = s }, end() {}, once() {}, removeListener() {} }
+    const res = { destroyed: false, writeHead(s) { status = s }, end() { this.onFinish?.() }, once(e, f) { if (e === 'finish') this.onFinish = f }, removeListener() {} }
     await ctx.routes.get('/dsh-browser-extension/connect')(huge, res)
     assert.equal(status, 413)
     assert.equal(destroyed, true)

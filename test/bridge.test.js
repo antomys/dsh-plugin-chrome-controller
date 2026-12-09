@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
+import { createServer, request as httpRequest } from 'node:http'
 import { Readable } from 'node:stream'
 import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
@@ -1357,6 +1358,81 @@ describe('BrowserExtensionBridge pairing failure limit', () => {
     for (let attempt = 0; attempt < 9; attempt += 1) {
       assert.equal((await call(context, 'authorize', wrong)).status, 401)
     }
+  })
+})
+
+describe('BrowserExtensionBridge oversized bodies on a real HTTP server', () => {
+  let bridge
+  let server
+  afterEach(async () => {
+    await bridge?.close()
+    bridge = undefined
+    server?.closeAllConnections()
+    await new Promise(resolve => server === undefined ? resolve() : server.close(resolve))
+    server = undefined
+  })
+
+  /** Mount the bridge's extension routes on a loopback node:http server. */
+  async function serve(context) {
+    server = createServer((request, response) => {
+      const handler = context.routes.get(request.url)
+      if (handler === undefined) {
+        response.writeHead(404)
+        response.end()
+        return
+      }
+      void handler(request, response)
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    return 'http://127.0.0.1:' + server.address().port + '/dsh-browser-extension/'
+  }
+
+  it('answers a control body over the cap with a 413 JSON reply and still serves normal bodies', async () => {
+    const context = fakeContext()
+    bridge = await BrowserExtensionBridge.create(context, { operationTimeoutMs: 1000 })
+    const base = await serve(context)
+    const post = (path, body) => fetch(base + path, {
+      method: 'POST',
+      headers: { origin: EXTENSION_ORIGIN, 'content-type': 'application/json' },
+      body,
+    })
+    for (const size of [5_000, 200_000]) {
+      const oversized = await post('connect', JSON.stringify({ pairToken: 'x'.repeat(size) }))
+      assert.equal(oversized.status, 413, size + ' bytes')
+      assert.equal(oversized.headers.get('connection'), 'close')
+      assert.deepEqual(await oversized.json(), { error: 'Request body is too large' })
+    }
+    const authorized = await post('authorize', JSON.stringify({ pairingCode: await pairingCode(context) }))
+    assert.equal(authorized.status, 200)
+    const { pairToken } = await authorized.json()
+    const connected = await post('connect', JSON.stringify({ pairToken }))
+    assert.equal(connected.status, 200)
+    assert.equal(typeof (await connected.json()).sessionToken, 'string')
+  })
+
+  it('replies 413 once the cap is passed, without waiting for the rest of the body', async () => {
+    const context = fakeContext()
+    bridge = await BrowserExtensionBridge.create(context, { operationTimeoutMs: 1000 })
+    const base = await serve(context)
+    // The client sends 8 KiB of a body it never finishes: a server that read
+    // the whole body before answering would never reply.
+    const reply = await new Promise((resolve, reject) => {
+      const request = httpRequest(base + 'poll', {
+        method: 'POST',
+        headers: { origin: EXTENSION_ORIGIN, 'content-type': 'application/json', 'transfer-encoding': 'chunked' },
+      }, response => {
+        let text = ''
+        response.setEncoding('utf8')
+        response.on('data', chunk => { text += chunk })
+        response.on('end', () => resolve({ status: response.statusCode, headers: response.headers, text }))
+        response.on('error', reject)
+      })
+      request.on('error', reject)
+      request.write('{"sessionToken":"' + 'a'.repeat(8_192))
+    })
+    assert.equal(reply.status, 413)
+    assert.equal(reply.headers.connection, 'close')
+    assert.deepEqual(JSON.parse(reply.text), { error: 'Request body is too large' })
   })
 })
 

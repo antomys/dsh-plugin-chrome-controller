@@ -64,15 +64,33 @@ The included skill has examples for choosing the right tab and frame, watching c
 
 ## Security and approvals
 
-- **DSH Web origin isolation.** The paired DSH Web origin (including loopback aliases `127.0.0.0/8`, `localhost`, `*.localhost`, `[::1]`, `[::ffff:127.0.0.0/8]`, and `0.0.0.0` on the DSH port, the server bind host, and configured `trustedHosts`) can never be listed, navigated to, scripted, debugged, downloaded from, or captured through browser tools, regardless of the Site access setting. Local dev servers on other loopback ports continue to work.
+- **DSH Web origin isolation.** The paired DSH Web origin (including loopback aliases `127.0.0.0/8`, `localhost`, `*.localhost`, `[::1]`, `[::ffff:127.0.0.0/8]`, and `0.0.0.0` on the DSH port, the server bind host, and configured `trustedHosts`) can never be listed, navigated to, scripted, debugged, downloaded from, or captured through browser tools, regardless of the Site access setting. The one exception is `dsh_browser_clipboard_read`, described under Breaking changes. Local dev servers on other loopback ports continue to work.
 - **Scheme restrictions.** Non-HTTP(S) schemes (such as `chrome://`, `file://`, and `chrome-extension://`) cannot be scripted, debugged, or activated/closed through browser tools. Blank tabs (New Tab and `about:blank`) can still be listed, navigated, activated, and closed.
 - **Network capture cookie and origin scoping.** Sensitive network capture (`includeSensitiveData` or `includeResponseBodies`) is scoped to the approved tab origin; cross-origin sensitive fields (including cross-origin redirect chains) are withheld and reported in `sensitiveDataWithheld`. `Network.getCookies` omits cookies belonging to the DSH host and port as well as `dsh-auth-*` cookies, and captured request/response headers strip `dsh-auth-*` cookies, while cookies for local dev servers on other loopback ports are preserved.
 - **Upload path restrictions.** `dsh_browser_upload` rejects UNC paths (`\\`, `//`, `/\`, `\/`) and dotfiles or dot-directories in both the plugin and the extension.
 - **Approval prompts.** Users are asked to approve sensitive actions in DSH Web before execution:
   - **Every call:** `dsh_browser_upload` (shows origin and file paths), `dsh_browser_network` with `includeSensitiveData` or `includeResponseBodies`, `dsh_browser_download` with `saveAs: false`, `dsh_browser_capture_download`, `dsh_browser_clipboard_read`, `dsh_browser_workbook_values`, and `dsh_browser_workbook_file`.
   - **Once per origin per session:** `dsh_browser_evaluate`, plus any `evaluate` step inside `dsh_browser_sequence`, `dsh_browser_network`, or `dsh_browser_console` (passive network/console capture without `evaluate` steps or sensitive flags does not prompt). Approvals are bound to the target tab or frame origin and re-checked immediately before execution.
+  - **No prompt:** `dsh_browser_workbook_status`, `dsh_browser_workbook_navigate`, and `dsh_browser_workbook_probe` return no cell values, so they do not ask.
 
 For long typing tasks, raise `operationTimeoutMs` in the DSH plugin configuration. Standard browser operations default to 30 seconds. For example, `300000` sets a five-minute bridge timeout. Change waits have a separate 10-minute default. A shorter DSH execution deadline can end either kind of operation.
+
+### Breaking changes
+
+These changes can break existing workflows:
+
+- DSH Web cannot be driven through browser tools. Every tool is refused on the DSH Web tab except `dsh_browser_clipboard_read`, which, after its per-call approval, injects a fixed reader with no arguments and returns only the clipboard text.
+- Pages with non-HTTP(S) schemes cannot be scripted or debugged.
+- `dsh_browser_upload` refuses UNC paths and dotfiles.
+- The approval prompts listed above are new. Tools that ran without asking now ask on every call or once per origin.
+- `dsh_browser_download` with `action: "status"` or `"cancel"` only acts on downloads this extension started. Status reports `finalUrlVerified`, and a download whose final URL is refused is cancelled and reported as blocked.
+- `dsh_browser_workbook_file` fetches only from allowlisted HTTPS Microsoft and SharePoint WOPI hosts, refuses redirects, caps the response at 10 MB, and checks the content. Empty bodies, HTML, JSON or XML error bodies, and non-workbook archives are refused; .xlsx, .xlsm, .xls, .ods, CSV, and TSV pass.
+- `dsh_browser_tabs` with `action: "open"` always waits for the page to load. If the tab ends on the DSH Web origin, it is closed and the call is refused. On a timeout or a blank or non-HTTP(S) page, the error names the tab ("Tab <id> was opened, but ...") so it can be inspected or closed.
+- `dsh_browser_back` and `dsh_browser_forward` always go through the debugger, in every Site access mode, so the target history entry is checked first. An entry that is not HTTP(S), such as a New Tab page, is refused.
+- Network capture withholds records whose request or response URL is on the DSH Web origin or denied by Site access, and reports how many in `requestsWithheldByPolicy`. `data:` records are still returned in elided form, and `blob:` records are judged by their inner origin. `totalRequestCount` counts records after that withholding and before the `urlIncludes` and `resourceTypes` filters.
+- `dsh_browser_capture_download` reports a download refused by Site access or the DSH Web block as `refusedByPolicy`, with a reason saying the download was refused by Site Access or the DSH Web block.
+
+This release does not change pairing protocol v1, so existing pairings keep working. The clipboard flow is unchanged: `dsh_browser_clipboard_read` still reads through the active tab. The `dsh_browser_workbook_file` result shape is unchanged: base64 or text in the result, with nothing saved.
 
 ## License
 

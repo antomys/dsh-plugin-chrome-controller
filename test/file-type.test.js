@@ -237,7 +237,7 @@ describe('verifyWorkbookContent', () => {
     assert.equal(tsv.fileName, 'workbook.tsv')
   })
 
-  it('rejects empty bodies, HTML error pages, non-workbook binaries, non-spreadsheet ZIPs, and JSON/XML/prose text', () => {
+  it('rejects empty bodies, HTML error pages, non-workbook binaries, non-spreadsheet ZIPs, and JSON/XML text', () => {
     assert.throws(() => verifyWorkbookContent({ data: Buffer.alloc(0) }), /empty/u)
     assert.throws(
       () => verifyWorkbookContent({ contentType: 'text/html', data: AMAZON_ERROR }),
@@ -260,11 +260,10 @@ describe('verifyWorkbookContent', () => {
       () => verifyWorkbookContent({ data: zipEntries(['[Content_Types].xml', 'word/document.xml']) }),
       /\.docx archive/u,
     )
-    // Reject JSON, XML, and non-tabular plain text.
+    // Reject JSON and XML error text.
     assert.throws(() => verifyWorkbookContent({ contentType: 'application/json', data: Buffer.from('{"error":"unauthorized"}\n') }), /structured text/u)
     assert.throws(() => verifyWorkbookContent({ contentType: 'text/csv', data: Buffer.from('{"error":"unauthorized"}\n') }), /structured text/u)
     assert.throws(() => verifyWorkbookContent({ contentType: 'application/xml', data: Buffer.from('<?xml version="1.0"?><error>denied</error>') }), /structured text/u)
-    assert.throws(() => verifyWorkbookContent({ contentType: 'text/plain', data: Buffer.from('Access denied\nPlease sign in\n') }), /plain text/u)
 
     // verifyWorkbookText rejects empty, whitespace-only, and HTML responses while accepting tabular text.
     assert.doesNotThrow(() => verifyWorkbookText('A1\tB1\n1\t2\n'))
@@ -274,5 +273,45 @@ describe('verifyWorkbookContent', () => {
       () => verifyWorkbookText('<!doctype html><html><title>Sign in</title></html>'),
       error => error.message.startsWith(PAGE_ERROR_PREFIX) && /HTML page/u.test(error.message),
     )
+  })
+
+  it('accepts ordinary CSV served as application/octet-stream, however few or ragged its rows', () => {
+    const octet = 'application/octet-stream'
+    const csvs = {
+      'two lines': 'date,amount\n2026-11-18,42.00\n',
+      'one column': 'name\nalice\nbob\n',
+      'a quoted multi-line cell': 'id,note\n1,"first line\nsecond line"\n2,plain\n',
+      'a short last row': 'a,b,c\n1,2,3\n4,5\n',
+      'a bracketed header': '[id],name\n1,alice\n',
+    }
+    for (const [label, text] of Object.entries(csvs)) {
+      const result = verifyWorkbookContent({ contentType: octet, data: Buffer.from(text) })
+      assert.equal(result.kind, 'text', label)
+      assert.equal(result.fileName, 'workbook.csv', label)
+    }
+    assert.equal(verifyWorkbookContent({ contentType: octet, data: zipEntries(['[Content_Types].xml', 'xl/workbook.xml']) }).fileName, 'workbook.xlsx')
+    assert.equal(verifyWorkbookContent({ contentType: octet, data: OLE2 }).fileName, 'workbook.xls')
+  })
+
+  it('refuses HTML, empty and JSON error bodies without claiming a save or a page to re-read', () => {
+    const octet = 'application/octet-stream'
+    const refusals = [
+      () => verifyWorkbookContent({ contentType: octet, data: Buffer.alloc(0) }),
+      () => verifyWorkbookContent({ contentType: octet, data: Buffer.from(' \n\t\n') }),
+      () => verifyWorkbookContent({ contentType: octet, data: AMAZON_ERROR }),
+      () => verifyWorkbookContent({ contentType: octet, data: Buffer.from('{"error":{"code":"InvalidAuthenticationToken"}}') }),
+      () => verifyWorkbookContent({ contentType: octet, data: Buffer.from('[{"error":"unauthorized"}]') }),
+      () => verifyWorkbookContent({ contentType: octet, data: Buffer.from('<Error><Code>AccessDenied</Code></Error>') }),
+      () => verifyWorkbookText('<!doctype html><html><title>Sign in</title></html>'),
+    ]
+    for (const refuse of refusals) {
+      assert.throws(refuse, error => {
+        assert.ok(error.message.startsWith(PAGE_ERROR_PREFIX), error.message)
+        assert.match(error.message, /Expected workbook|Expected a workbook/u)
+        assert.match(error.message, /workbook session may have expired or need a sign-in/u)
+        assert.doesNotMatch(error.message, /Nothing was saved|page that lists it/u)
+        return true
+      })
+    }
   })
 })
