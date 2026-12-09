@@ -14,6 +14,7 @@ import {
   isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
 } from '../extension/origin.js'
 import { PAGE_ERROR_PREFIX } from '../extension/page-content.js'
+import { NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage } from '../extension/tab-load.js'
 import { BrowserExtensionBridge } from '../lib/bridge.js'
 import { apply } from '../lib/index.js'
 import { sanitizeFileName } from '../lib/workspace-file.js'
@@ -89,7 +90,7 @@ async function loadBackgroundHarness({
     normalizeText, selectElementTarget, validateTargetDeclaration,
     DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker, isDshAuthCookieName,
     isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
-    PAGE_ERROR_PREFIX,
+    PAGE_ERROR_PREFIX, NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage,
     AbortController, AbortSignal, URL, TextEncoder, TextDecoder, ReadableStream, Headers, Response,
     crypto, performance, clearTimeout,
     console: { ...console, warn: (...args) => { consoleWarnings.push(args.join(' ')) } },
@@ -133,6 +134,7 @@ async function loadBackgroundHarness({
       tabs: {
         onCreated: makeListenerSet(tabCreatedListeners),
         onUpdated: makeListenerSet(tabUpdatedListeners),
+        onRemoved: makeListenerSet([]),
         async query() { return [...tabMap.values()] },
         async get(id) {
           const tab = tabMap.get(id)
@@ -371,9 +373,9 @@ describe('DSH origin hard-deny, scheme allowlist & tab lifecycle checks', () => 
     assert.equal(off.scriptingCalls.length, 0)
   })
 
-  it('tabs.open closes a new tab that ended on DSH Web and names the tab it leaves open on other failures', async () => {
-    const openWith = (landed, timerScale = 1, domainFilter = undefined, extra = {}) => loadBackgroundHarness({
-      timerScale,
+  it('tabs.open refuses and closes a new tab that lands where tabs.close would refuse it, in every filter mode', async () => {
+    // Current plugins always send timeoutMs, so these run the waiting contract.
+    const openWith = (landed, domainFilter = undefined, extra = {}) => loadBackgroundHarness({
       ...(domainFilter === undefined ? {} : { domainFilter }),
       ...extra,
       tabCreateImpl: ({ url }, tabMap) => {
@@ -382,65 +384,84 @@ describe('DSH origin hard-deny, scheme allowlist & tab lifecycle checks', () => 
         return { id: 99, url, status: 'loading' }
       },
     })
+    const open = (harness, url = 'https://shop.test/') => harness.api.executeBrowserOperationNow('tabs.open', { url, timeoutMs: 60 })
+    const whitelist = { mode: 'whitelist', domains: ['shop.test'] }
 
-    const ok = await openWith({ url: 'https://shop.test/landing', status: 'complete' })
-    assert.equal((await ok.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' })).tabId, 99)
+    const ok = await openWith({ url: 'https://shop.test/landing', status: 'complete', title: 'Landing' })
+    assert.deepEqual({ ...await open(ok) }, { tabId: 99, url: 'https://shop.test/landing', title: 'Landing', loaded: true })
 
+    // Filter off: DSH Web and non-HTTP(S) final pages are closed and refused.
     const dsh = await openWith({ url: 'http://127.0.0.1:3080/', status: 'complete' })
-    await assert.rejects(dsh.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/redirect' }), error => {
+    await assert.rejects(open(dsh, 'https://shop.test/redirect'), error => {
       assert.equal(error.message, 'Blocked access to the DSH Web origin. DSH Web cannot be controlled through browser tools.')
       return true
     })
     assert.deepEqual(dsh.removedTabs, [99])
-
-    const blank = await openWith({ url: 'about:blank', status: 'complete' })
-    await assert.rejects(blank.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }), /^Error: Tab 99 was opened, but Only HTTP and HTTPS pages/u)
-    assert.deepEqual(blank.removedTabs, [])
-
-    const slow = await openWith({ status: 'loading' }, 0.001)
-    await assert.rejects(slow.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }), /^Error: Tab 99 was opened, but Navigation did not finish before timeout/u)
-    assert.deepEqual(slow.removedTabs, [])
-
-    // A tab tabs.close would refuse is closed here, with the policy error itself.
-    const whitelist = { mode: 'whitelist', domains: ['shop.test'] }
-    const denied = await openWith({ url: 'https://blocked.test/landing', status: 'complete' }, 1, whitelist)
-    await assert.rejects(denied.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/redirect' }), error => {
-      assert.match(error.message, /^Blocked by the browser domain filter \(whitelist\)/u)
-      return true
-    })
-    assert.deepEqual(denied.removedTabs, [99])
-
     const nonHttp = await openWith({ url: 'chrome://settings/', status: 'complete' })
-    await assert.rejects(nonHttp.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }), /^Error: Only HTTP and HTTPS pages/u)
+    await assert.rejects(open(nonHttp), /^Error: Only HTTP and HTTPS pages/u)
     assert.deepEqual(nonHttp.removedTabs, [99])
-
-    // A slow but allowed tab under a whitelist stays open and is named.
-    const slowAllowed = await openWith({ status: 'loading' }, 0.001, whitelist)
-    await assert.rejects(slowAllowed.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }), /^Error: Tab 99 was opened, but Navigation did not finish/u)
-    assert.deepEqual(slowAllowed.removedTabs, [])
-
-    // A blank tab whose pending URL is refused: the refusal names the pending URL's policy.
-    const pendingDenied = await openWith({ url: '', pendingUrl: 'https://blocked.test/x', status: 'loading' }, 0.001, whitelist)
-    await assert.rejects(pendingDenied.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }),
-      /^Error: Blocked by the browser domain filter \(whitelist\)/u)
-    assert.deepEqual(pendingDenied.removedTabs, [99])
-    const pendingDsh = await openWith({ url: 'about:blank', pendingUrl: 'http://127.0.0.1:3080/', status: 'loading' }, 0.001)
-    await assert.rejects(pendingDsh.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }), /^Error: Blocked access to the DSH Web origin/u)
+    const pendingDsh = await openWith({ url: 'about:blank', pendingUrl: 'http://127.0.0.1:3080/', status: 'loading' })
+    await assert.rejects(open(pendingDsh), /^Error: Blocked access to the DSH Web origin/u)
     assert.deepEqual(pendingDsh.removedTabs, [99])
-
-    // The refused tab cannot be closed: the policy error says so.
-    const stuck = await openWith({ url: 'https://blocked.test/landing', status: 'complete' }, 1, whitelist, {
+    const dshStuck = await openWith({ url: 'http://127.0.0.1:3080/', status: 'complete' }, undefined, {
       tabRemoveImpl: async () => { throw new Error('Tabs cannot be edited right now') },
     })
-    await assert.rejects(stuck.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }),
-      /^Error: Blocked by the browser domain filter \(whitelist\)\..* Tab 99 could not be closed\.$/u)
+    await assert.rejects(open(dshStuck), /^Error: Blocked access to the DSH Web origin\..* \(tabId 99\) could not be closed and is still open; ask the user to close it in Chrome\.$/u)
 
-    // The tab is already gone: the original error, without naming a tab that does not exist.
+    // Filter off: a slow load, a blank page, a vanished tab, or Chrome's error page is
+    // reported with loaded: false and the tab id; the tab stays open.
+    const slow = await openWith({ status: 'loading' })
+    assert.deepEqual({ ...await open(slow) }, { tabId: 99, url: 'https://shop.test/', title: '', loaded: false })
+    const blank = await openWith({ url: 'about:blank', status: 'complete' })
+    assert.deepEqual({ ...await open(blank) }, { tabId: 99, url: 'about:blank', title: '', loaded: false })
     const gone = await loadBackgroundHarness({ tabCreateImpl: ({ url }) => ({ id: 99, url, status: 'loading' }) })
-    await assert.rejects(gone.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }), error => {
-      assert.equal(error.message, 'No tab 99')
-      return true
+    assert.deepEqual({ ...await open(gone) }, { tabId: 99, url: 'https://shop.test/', title: '', loaded: false })
+    const failed = await openWith({ url: 'chrome-error://chromewebdata/', status: 'complete' })
+    assert.deepEqual({ ...await open(failed) }, { tabId: 99, url: 'chrome-error://chromewebdata/', title: '', loaded: false })
+    for (const harness of [slow, blank, gone, failed]) assert.deepEqual(harness.removedTabs, [])
+
+    // Site access on: a denied page is closed with the filter error; so is a tab whose wait timed out.
+    const denied = await openWith({ url: 'https://blocked.test/landing', status: 'complete' }, whitelist)
+    await assert.rejects(open(denied, 'https://shop.test/redirect'), /^Error: Blocked by the browser domain filter \(whitelist\)/u)
+    assert.deepEqual(denied.removedTabs, [99])
+    const slowAllowed = await openWith({ status: 'loading' }, whitelist)
+    await assert.rejects(open(slowAllowed), /^Error: Navigation did not finish before timeout/u)
+    assert.deepEqual(slowAllowed.removedTabs, [99])
+    const pendingDenied = await openWith({ url: '', pendingUrl: 'https://blocked.test/x', status: 'loading' }, whitelist)
+    await assert.rejects(open(pendingDenied), /^Error: Navigation did not finish before timeout/u)
+    assert.deepEqual(pendingDenied.removedTabs, [99])
+    const stuck = await openWith({ url: 'https://blocked.test/landing', status: 'complete' }, whitelist, {
+      tabRemoveImpl: async () => { throw new Error('Tabs cannot be edited right now') },
     })
+    await assert.rejects(open(stuck), /^Error: Blocked by the browser domain filter \(whitelist\)\..* \(tabId 99\) could not be closed and is still open/u)
+  })
+
+  it('keeps an error-page tab out of reach of scripts and the debugger, and refuses a navigate from it to DSH Web', async () => {
+    const errorTab = { id: 1, url: 'chrome-error://chromewebdata/', status: 'complete' }
+    const harness = await loadBackgroundHarness({ tabs: [errorTab] })
+    for (const [method, params] of [
+      ['page.evaluate', { tabId: 1, expression: '1' }],
+      ['page.click', { tabId: 1, x: 1, y: 1 }],
+      ['page.uploadFiles', { tabId: 1, selector: 'input', paths: ['/tmp/a.txt'] }],
+      ['page.screenshot', { tabId: 1 }],
+      ['page.wait', { tabId: 1, durationMs: 0 }],
+      ['tabs.activate', { tabId: 1 }],
+    ]) {
+      await assert.rejects(harness.api.executeBrowserOperationNow(method, params), /Only HTTP and HTTPS pages/u, method)
+    }
+    await assert.rejects(harness.api.withDebugger(1, () => {}), /Only HTTP and HTTPS pages/u)
+    await assert.rejects(harness.api.executeBrowserOperationNow('page.navigate', { tabId: 1, url: 'http://127.0.0.1:3080/' }), /DSH Web origin/u)
+    assert.equal(harness.debuggerAttachCalls.length, 0)
+    assert.equal(harness.scriptingCalls.length, 0)
+    // Recovery stays possible without Site access: navigate away, or close it.
+    assert.equal((await harness.api.executeBrowserOperationNow('page.navigate', { tabId: 1, url: 'https://shop.test/' })).url, 'https://shop.test/')
+    harness.tabMap.set(1, errorTab)
+    assert.deepEqual({ ...await harness.api.executeBrowserOperationNow('tabs.close', { tabId: 1 }) }, { tabId: 1, closed: true })
+    // With Site access, both are refused with the filter's message.
+    const guarded = await loadBackgroundHarness({ tabs: [errorTab], domainFilter: { mode: 'whitelist', domains: ['shop.test'] } })
+    await assert.rejects(guarded.api.executeBrowserOperationNow('page.navigate', { tabId: 1, url: 'https://shop.test/' }), /Blocked by the browser domain filter/u)
+    await assert.rejects(guarded.api.executeBrowserOperationNow('tabs.close', { tabId: 1 }), /Blocked by the browser domain filter/u)
+    assert.deepEqual(guarded.removedTabs, [])
   })
 
   it('blocks DSH Web URLs in plugin tools before contacting the extension', async () => {

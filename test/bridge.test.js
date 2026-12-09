@@ -10,6 +10,7 @@ import {
   createDshOriginBlocker, isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isDshAuthCookieName,
   isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin, parseDomainFilterEntries,
 } from '../extension/origin.js'
+import { NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage } from '../extension/tab-load.js'
 import { BrowserExtensionBridge } from '../lib/bridge.js'
 import { apply } from '../lib/index.js'
 
@@ -481,6 +482,7 @@ it('enforces saved URL rules on tab access and same-document navigation', { time
     AbortController, AbortSignal, URL,
     DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker, isDshAuthCookieName,
     isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
+    NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage,
     chrome: {
       storage: {
         onChanged: { addListener() {} },
@@ -525,6 +527,7 @@ it('unblocks a suspended Chrome command without running the rest of its sequence
     AbortController, AbortSignal, URL, crypto, performance, setTimeout, clearTimeout,
     DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker, isDshAuthCookieName,
     isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
+    NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage,
     chrome: {
       storage: {
         onChanged: { addListener() {} },
@@ -685,6 +688,7 @@ async function dropdownFixture({ searchable = false, replaceOnHover = false, com
     ShadowRoot: class {}, getComputedStyle: () => ({ pointerEvents: 'auto' }),
     DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker, isDshAuthCookieName,
     isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
+    NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage,
     chrome: {
       storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
       tabs: { async get() { return { id: 42, url: 'https://example.test/' } } },
@@ -888,6 +892,7 @@ async function paginationFixture(pages, { links = false, stall = false, replaceN
     getComputedStyle: () => ({ pointerEvents: 'auto' }),
     DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker, isDshAuthCookieName,
     isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
+    NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage,
     chrome: {
       storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
       tabs: { async get() { return { url: currentUrl() } } },
@@ -1069,6 +1074,7 @@ async function noteContextFixture(url = 'https://notes.example/settings') {
     URL, TextEncoder, crypto, setTimeout, clearTimeout, performance, NOTE_CONTEXT_MATCHING_KEY,
     DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker, isDshAuthCookieName,
     isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
+    NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage,
     chrome: {
       runtime: { id: 'fixture', getURL: name => extensionOrigin + '/' + name },
       windows: { async create() {} },

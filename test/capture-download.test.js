@@ -91,8 +91,8 @@ describe('dsh_browser_capture_download', () => {
       bytes: pdf.length,
       contentType: 'application/pdf',
       contentDisposition: 'attachment; filename="Invoice-42.pdf"',
-      url: 'https://shop.test/invoices/42.pdf?token=secret',
-      sourceOrigin: 'https://shop.test',
+      url: 'https://example.com/invoices/42.pdf?token=secret',
+      sourceOrigin: 'https://example.com',
       navigated: false,
       also: [{ via: 'response', contentType: 'application/pdf', bytes: pdf.length }],
     }))
@@ -117,7 +117,7 @@ describe('dsh_browser_capture_download', () => {
     assert.equal(result.relativePath, '.tmp/downloads/Invoice-42.pdf')
     assert.equal(result.contentType, 'application/pdf')
     assert.equal(result.via, 'download')
-    assert.equal(result.sourceOrigin, 'https://shop.test')
+    assert.equal(result.sourceOrigin, 'https://example.com')
     assert.equal(result.navigated, false)
     assert.equal(result.bytes, pdf.length)
     assert.equal(result.sha256, createHash('sha256').update(pdf).digest('hex'))
@@ -140,7 +140,7 @@ describe('dsh_browser_capture_download', () => {
       base64: zip.toString('base64'),
       bytes: zip.length,
       contentType: 'application/zip',
-      sourceOrigin: 'https://shop.test',
+      sourceOrigin: 'https://example.com',
       navigated: false,
       suggestedFileName: 'Laposte_Factures_140926_300926.zip',
       also: [],
@@ -166,7 +166,7 @@ describe('dsh_browser_capture_download', () => {
       base64: pdf.toString('base64'),
       bytes: pdf.length,
       contentType: 'application/pdf',
-      sourceOrigin: 'https://shop.test',
+      sourceOrigin: 'https://example.com',
       navigated: false,
       suggestedFileName: 'suggested-name.pdf',
       also: [],
@@ -291,14 +291,14 @@ describe('dsh_browser_capture_download', () => {
           captured: true,
           source: 'url',
           via: 'download',
-          url: 'https://shop.test/dl/1',
+          url: 'https://example.com/dl/1',
           contentType: '',
-          sourceOrigin: 'https://shop.test',
+          sourceOrigin: 'https://example.com',
           navigated: false,
         }
       }
       if (command.method === 'page.fetchFile') {
-        return { tabId: 7, needsApproval: 'cors-retry', url: 'https://shop.test/dl/1', retryToken: 'token-1' }
+        return { tabId: 7, needsApproval: 'cors-retry', url: 'https://example.com/dl/1', retryToken: 'token-1' }
       }
       return {
         tabId: 7,
@@ -315,7 +315,7 @@ describe('dsh_browser_capture_download', () => {
     assert.deepEqual(commands.map(command => command.method), ['page.captureDownload', 'page.fetchFile', 'page.fetchFileRetry'])
     const result = await pending
     assert.equal(result.saved, true)
-    assert.equal(result.sourceOrigin, 'https://shop.test')
+    assert.equal(result.sourceOrigin, 'https://example.com')
     assert.equal(context.services.approval.asked.length, 2)
     assert.match(context.services.approval.asked[1].reason, /Allow the Chrome extension to fetch it/u)
     assert.equal(JSON.stringify(result).includes('retryToken'), false)
@@ -329,7 +329,7 @@ describe('dsh_browser_capture_download', () => {
     const answer = await answerWithTab(() => ({
       captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
       contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
-      url: 'https://shop.test/a.pdf', sourceOrigin: 'https://shop.test', navigated: false, also: [],
+      url: 'https://example.com/a.pdf', sourceOrigin: 'https://example.com', navigated: false, also: [],
       unsafeDownloads: false,
     }))
     const pending = tool().execute({ tabId: 7, selector: 'a' }, exec())
@@ -346,7 +346,7 @@ describe('dsh_browser_capture_download', () => {
     const answer = await answerWithTab(() => ({
       captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
       contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
-      url: 'https://shop.test/a.pdf', sourceOrigin: 'https://shop.test', navigated: false, also: [],
+      url: 'https://example.com/a.pdf', sourceOrigin: 'https://example.com', navigated: false, also: [],
       unsafeDownloads: true,
     }))
     const pending = tool().execute({ tabId: 7, selector: 'a' }, exec())
@@ -368,7 +368,7 @@ describe('dsh_browser_capture_download', () => {
     const answer = await answerWithTab(() => ({
       captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
       contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
-      url: 'https://shop.test/a.pdf', sourceOrigin: 'https://shop.test', navigated: false, also: [],
+      url: 'https://example.com/a.pdf', sourceOrigin: 'https://example.com', navigated: false, also: [],
       unsafeDownloads: true,
     }))
     const pending = tool().execute({ tabId: 7, selector: 'a' }, exec())
@@ -405,7 +405,7 @@ describe('dsh_browser_capture_download', () => {
   const capturedPdf = pdf => ({
     captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
     contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
-    url: 'https://shop.test/a.pdf', sourceOrigin: 'https://shop.test', navigated: false, also: [],
+    url: 'https://example.com/a.pdf', sourceOrigin: 'https://example.com', navigated: false, also: [],
     captureId: 'cap-1',
   })
 
@@ -501,7 +501,7 @@ describe('dsh_browser_capture_download', () => {
       if (command.method === 'page.dialogInspect') {
         return {
           status: 'open',
-          dialog: { id: 'd1', type: 'confirm', origin: 'https://shop.test', message: 'Leave the page?' },
+          dialog: { id: 'd1', type: 'confirm', origin: 'https://example.com', message: 'Leave the page?' },
         }
       }
       if (command.method === 'page.dialogRespond') return { status: 'dismissed' }
@@ -538,9 +538,9 @@ describe('dsh_browser_capture_download', () => {
           captured: true,
           source: 'url',
           via: 'download',
-          url: 'https://shop.test/secret/dl?id=42',
+          url: 'https://example.com/secret/dl?id=42',
           contentType: '',
-          sourceOrigin: 'https://shop.test',
+          sourceOrigin: 'https://example.com',
           navigated: false,
           also: [],
           captureId: 'cap-refused',
@@ -550,7 +550,7 @@ describe('dsh_browser_capture_download', () => {
         return {
           tabId: 7,
           needsApproval: 'cors-retry',
-          url: 'https://shop.test/secret/dl?id=42',
+          url: 'https://example.com/secret/dl?id=42',
           retryToken: 'retry-secret',
         }
       }
@@ -564,7 +564,7 @@ describe('dsh_browser_capture_download', () => {
     // The refusal must still be reported, so the extension resumes the download.
     const finish = await answer()
     const error = await pending.then(() => undefined, failure => failure)
-    assert.match(error.message, /credentialed request to https:\/\/shop\.test\. Nothing was saved/u)
+    assert.match(error.message, /credentialed request to https:\/\/example\.com\. Nothing was saved/u)
     assert.doesNotMatch(error.message, /dl\?id=42|retry-secret/u)
     assert.deepEqual(finish.params, { captureId: 'cap-refused', saved: false })
     await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })

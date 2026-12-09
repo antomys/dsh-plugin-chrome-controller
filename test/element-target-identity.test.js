@@ -220,7 +220,7 @@ async function workerFor(page, options = {}) {
     Date: options.clockSkewMs ? class extends Date { static now() { return base + (skew += options.clockSkewMs) } } : Date,
     chrome: {
       storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
-      tabs: { async get() { return { id: 42, url: 'https://shop.test/' } }, async sendMessage() { throw new Error('no overlay') } },
+      tabs: { async get() { return { id: 42, url: 'https://example.com/' } }, async sendMessage() { throw new Error('no overlay') } },
       webNavigation: {
         onCommitted: { addListener() {}, removeListener() {} },
         onHistoryStateUpdated: { addListener() {}, removeListener() {} },

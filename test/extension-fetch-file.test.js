@@ -69,7 +69,7 @@ describe('extension fetchFileAsBase64', () => {
 
   it('returns base64 bytes and headers from a readable response', async () => {
     stubFetch({ cors: () => new Response('%PDF', { headers: { 'content-type': 'application/pdf', 'content-disposition': 'attachment; filename="a.pdf"' } }) })
-    const result = await fetchFileAsBase64('https://shop.test/a.pdf', 1024, 'page')
+    const result = await fetchFileAsBase64('https://example.com/a.pdf', 1024, 'page')
     assert.equal(result.via, 'page')
     assert.equal(Buffer.from(result.base64, 'base64').toString(), '%PDF')
     assert.equal(result.contentType, 'application/pdf')
@@ -105,7 +105,7 @@ describe('extension fetchFileAsBase64', () => {
 
   it('refuses files over the byte limit', async () => {
     stubFetch({ cors: () => new Response('x'.repeat(20)) })
-    assert.match((await fetchFileAsBase64('https://shop.test/a.pdf', 10, 'page')).error, /larger than the 10-byte limit/u)
+    assert.match((await fetchFileAsBase64('https://example.com/a.pdf', 10, 'page')).error, /larger than the 10-byte limit/u)
   })
 
   it('fetches with redirect manual only when asked to, and reports a redirect without following it', async () => {
@@ -147,45 +147,45 @@ describe('extension approved retry', () => {
   })
 
   it('stops at a redirect and returns its target with a fresh token bound to the target', async () => {
-    const redirects = [{ tabId: -1, initiator: 'chrome-extension://ext', url: 'https://shop.test/dl/1', redirectUrl: 'https://bucket.s3.test/inv.pdf?X-Amz-Signature=abc', statusCode: 302 }]
+    const redirects = [{ tabId: -1, initiator: 'chrome-extension://ext', url: 'https://example.com/dl/1', redirectUrl: 'https://bucket.s3.test/inv.pdf?X-Amz-Signature=abc', statusCode: 302 }]
     const flow = loadRetryFlow({ pagePayload: { blockedByCors: true }, redirects })
     const requested = []
     globalThis.fetch = async (url, init) => {
       requested.push([url, init.redirect])
-      if (url === 'https://shop.test/dl/1') { flow.emitRedirects(); return { type: 'opaqueredirect', ok: false, status: 0 } }
+      if (url === 'https://example.com/dl/1') { flow.emitRedirects(); return { type: 'opaqueredirect', ok: false, status: 0 } }
       return new Response('%PDF-1.4', { headers: { 'content-type': 'application/pdf' } })
     }
-    const first = await flow.fetchFileWithTabSession({ tabId: 7, url: 'https://shop.test/dl/1' })
-    const hop = await flow.fetchFileApprovedRetry({ tabId: 7, url: 'https://shop.test/dl/1', retryToken: first.retryToken })
+    const first = await flow.fetchFileWithTabSession({ tabId: 7, url: 'https://example.com/dl/1' })
+    const hop = await flow.fetchFileApprovedRetry({ tabId: 7, url: 'https://example.com/dl/1', retryToken: first.retryToken })
     assert.equal(hop.needsApproval, 'redirect')
     assert.equal(hop.location, 'https://bucket.s3.test/inv.pdf?X-Amz-Signature=abc')
     assert.equal(hop.status, 302)
     assert.equal(flow.listenerCount(), 0)
-    assert.deepEqual(requested, [['https://shop.test/dl/1', 'manual']])
+    assert.deepEqual(requested, [['https://example.com/dl/1', 'manual']])
     const done = await flow.fetchFileApprovedRetry({ tabId: 7, url: hop.location, retryToken: hop.retryToken })
     assert.equal(Buffer.from(done.base64, 'base64').toString(), '%PDF-1.4')
     assert.deepEqual(requested[1], [hop.location, 'manual'])
   })
 
   it('refuses a redirect to a non-HTTP URL', async () => {
-    const flow = loadRetryFlow({ pagePayload: { blockedByCors: true }, redirects: [{ tabId: -1, initiator: 'chrome-extension://ext', url: 'https://shop.test/dl', redirectUrl: 'file:///etc/passwd', statusCode: 302 }] })
+    const flow = loadRetryFlow({ pagePayload: { blockedByCors: true }, redirects: [{ tabId: -1, initiator: 'chrome-extension://ext', url: 'https://example.com/dl', redirectUrl: 'file:///etc/passwd', statusCode: 302 }] })
     globalThis.fetch = async () => { flow.emitRedirects(); return { type: 'opaqueredirect', ok: false, status: 0 } }
-    const first = await flow.fetchFileWithTabSession({ tabId: 7, url: 'https://shop.test/dl' })
-    await assert.rejects(flow.fetchFileApprovedRetry({ tabId: 7, url: 'https://shop.test/dl', retryToken: first.retryToken }), /unsupported URL/u)
+    const first = await flow.fetchFileWithTabSession({ tabId: 7, url: 'https://example.com/dl' })
+    await assert.rejects(flow.fetchFileApprovedRetry({ tabId: 7, url: 'https://example.com/dl', retryToken: first.retryToken }), /unsupported URL/u)
   })
 })
 
 describe('blob: URLs', () => {
-  const blobUrl = 'blob:https://www.shop.test/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
+  const blobUrl = 'blob:https://www.example.com/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
   afterEach(() => { globalThis.fetch = realFetch })
 
   it('fileSourceUrl accepts http(s) and blob:https URLs, and nothing else', () => {
     const { fileSourceUrl } = loadRetryFlow({ pagePayload: {} })
-    assert.equal(fileSourceUrl('https://shop.test/a.pdf'), 'https://shop.test/a.pdf')
-    assert.equal(fileSourceUrl('http://shop.test/a.pdf'), 'http://shop.test/a.pdf')
+    assert.equal(fileSourceUrl('https://example.com/a.pdf'), 'https://example.com/a.pdf')
+    assert.equal(fileSourceUrl('http://example.com/a.pdf'), 'http://example.com/a.pdf')
     assert.equal(fileSourceUrl(blobUrl), blobUrl)
     assert.equal(fileSourceUrl('blob:http://localhost:3000/abc'), 'blob:http://localhost:3000/abc')
-    for (const bad of ['blob:null/abc', 'blob:file:///tmp/a', 'blob:ftp://host/abc', 'blob:', 'blob:not a url', 'ftp://shop.test/a', 'javascript:alert(1)', 'file:///etc/passwd', 'data:text/plain,hi', 'https://user:pw@shop.test/a.pdf', 'blob:https://user:pw@shop.test/abc', undefined]) {
+    for (const bad of ['blob:null/abc', 'blob:file:///tmp/a', 'blob:ftp://host/abc', 'blob:', 'blob:not a url', 'ftp://example.com/a', 'javascript:alert(1)', 'file:///etc/passwd', 'data:text/plain,hi', 'https://user:pw@example.com/a.pdf', 'blob:https://user:pw@example.com/abc', undefined]) {
       assert.throws(() => fileSourceUrl(bad), undefined, String(bad))
     }
   })
@@ -195,7 +195,7 @@ describe('blob: URLs', () => {
     assert.throws(() => fileSourceUrl('blob:null/abc'), /Only blob: URLs created by an HTTP or HTTPS page can be saved/u)
     assert.throws(() => fileSourceUrl('blob:file:///tmp/a'), /Only blob: URLs created by an HTTP or HTTPS page/u)
     assert.throws(() => fileSourceUrl('blob:chrome-extension://abc/uuid'), /Only blob: URLs created by an HTTP or HTTPS page/u)
-    assert.throws(() => fileSourceUrl('blob:https://user:pw@shop.test/abc'), /embedded credentials/u)
+    assert.throws(() => fileSourceUrl('blob:https://user:pw@example.com/abc'), /embedded credentials/u)
     assert.throws(() => fileSourceUrl('blob:'), /Only blob: URLs created by an HTTP or HTTPS page/u)
   })
 
