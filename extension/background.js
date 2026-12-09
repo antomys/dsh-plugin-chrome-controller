@@ -2721,11 +2721,12 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         tab = await navigateTabAndWait(created.id, url, signal, true)
         requireTabDomainAccess(policy, tab)
       } catch (error) {
-        // The tab exists now: close it if it landed on DSH Web, otherwise name it so it is not orphaned.
+        // The tab exists now. One that tabs.close would refuse (DSH Web, Site Access,
+        // non-HTTP) is closed here; any other is named so the model can close it.
         const latest = await chrome.tabs.get(created.id).catch(() => tab)
-        if (policy.isDshOrigin(latest?.url) || policy.isDshOrigin(latest?.pendingUrl)) {
+        if (latest !== undefined && !tabAllowedInList(policy, latest)) {
           await chrome.tabs.remove(created.id).catch(() => {})
-          throw new Error('Blocked access to the DSH Web origin. DSH Web cannot be controlled through browser tools.')
+          requireTabDomainAccess(policy, latest)
         }
         if (signal?.aborted) throw error
         throw new Error('Tab ' + String(created.id) + ' was opened, but ' + (error instanceof Error ? error.message : String(error)))

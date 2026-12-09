@@ -350,8 +350,9 @@ describe('DSH origin hard-deny, scheme allowlist & tab lifecycle checks', () => 
   })
 
   it('tabs.open closes a new tab that ended on DSH Web and names the tab it leaves open on other failures', async () => {
-    const openWith = (landed, timerScale = 1) => loadBackgroundHarness({
+    const openWith = (landed, timerScale = 1, domainFilter = undefined) => loadBackgroundHarness({
       timerScale,
+      ...(domainFilter === undefined ? {} : { domainFilter }),
       tabCreateImpl: ({ url }, tabMap) => {
         const tab = { id: 99, url, status: 'loading', ...landed }
         tabMap.set(99, tab)
@@ -376,6 +377,24 @@ describe('DSH origin hard-deny, scheme allowlist & tab lifecycle checks', () => 
     const slow = await openWith({ status: 'loading' }, 0.001)
     await assert.rejects(slow.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }), /^Error: Tab 99 was opened, but Navigation did not finish before timeout/u)
     assert.deepEqual(slow.removedTabs, [])
+
+    // A tab tabs.close would refuse is closed here, with the policy error itself.
+    const whitelist = { mode: 'whitelist', domains: ['shop.test'] }
+    const denied = await openWith({ url: 'https://blocked.test/landing', status: 'complete' }, 1, whitelist)
+    await assert.rejects(denied.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/redirect' }), error => {
+      assert.match(error.message, /^Blocked by the browser domain filter \(whitelist\)/u)
+      return true
+    })
+    assert.deepEqual(denied.removedTabs, [99])
+
+    const nonHttp = await openWith({ url: 'chrome://settings/', status: 'complete' })
+    await assert.rejects(nonHttp.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }), /^Error: Only HTTP and HTTPS pages/u)
+    assert.deepEqual(nonHttp.removedTabs, [99])
+
+    // A slow but allowed tab under a whitelist stays open and is named.
+    const slowAllowed = await openWith({ status: 'loading' }, 0.001, whitelist)
+    await assert.rejects(slowAllowed.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/' }), /^Error: Tab 99 was opened, but Navigation did not finish/u)
+    assert.deepEqual(slowAllowed.removedTabs, [])
   })
 
   it('blocks DSH Web URLs in plugin tools before contacting the extension', async () => {
