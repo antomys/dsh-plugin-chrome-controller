@@ -462,6 +462,58 @@ describe('DSH origin hard-deny, scheme allowlist & tab lifecycle checks', () => 
     await assert.rejects(guarded.api.executeBrowserOperationNow('page.navigate', { tabId: 1, url: 'https://shop.test/' }), /Blocked by the browser domain filter/u)
     await assert.rejects(guarded.api.executeBrowserOperationNow('tabs.close', { tabId: 1 }), /Blocked by the browser domain filter/u)
     assert.deepEqual(guarded.removedTabs, [])
+
+    // An error page already navigating to DSH Web is refused by close and navigate even without Site access.
+    const pendingDsh = await loadBackgroundHarness({ tabs: [{ ...errorTab, pendingUrl: 'http://127.0.0.1:3080/x' }] })
+    await assert.rejects(pendingDsh.api.executeBrowserOperationNow('tabs.close', { tabId: 1 }), /DSH Web origin/u)
+    await assert.rejects(pendingDsh.api.executeBrowserOperationNow('page.navigate', { tabId: 1, url: 'https://shop.test/' }), /DSH Web origin/u)
+    assert.deepEqual(pendingDsh.removedTabs, [])
+  })
+
+  it('lists an error-page tab only without Site access and only when its pending URL is allowed', async () => {
+    const tabs = [
+      { id: 1, url: 'https://shop.test/' },
+      { id: 2, url: 'chrome-error://chromewebdata/', status: 'complete' },
+      { id: 3, url: 'chrome-error://chromewebdata/', status: 'complete', pendingUrl: 'http://127.0.0.1:3080/x' },
+      { id: 4, url: 'chrome://settings/' },
+    ]
+    const off = await loadBackgroundHarness({ tabs })
+    assert.deepEqual((await off.api.executeBrowserOperationNow('tabs.list', {})).tabs.map(tab => tab.tabId), [1, 2])
+    const guarded = await loadBackgroundHarness({ tabs, domainFilter: { mode: 'whitelist', domains: ['shop.test'] } })
+    assert.deepEqual((await guarded.api.executeBrowserOperationNow('tabs.list', {})).tabs.map(tab => tab.tabId), [1])
+  })
+
+  it('tabs.open closes a tab it created when the call is cancelled on a page tabs.close would refuse, and keeps an allowed one open', async () => {
+    const openCancelled = async landed => {
+      const harness = await loadBackgroundHarness({
+        tabCreateImpl: ({ url }, tabMap) => {
+          tabMap.set(99, { id: 99, url, status: 'loading', ...landed })
+          return { id: 99, url, status: 'loading' }
+        },
+      })
+      const controller = new AbortController()
+      setTimeout(() => controller.abort(new Error('caller cancelled')), 20)
+      const outcome = await harness.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/slow', timeoutMs: 5_000 }, controller.signal)
+        .then(() => undefined, error => error)
+      return { harness, outcome }
+    }
+    const onDsh = await openCancelled({ url: 'http://127.0.0.1:3080/session' })
+    assert.equal(onDsh.outcome?.message, 'caller cancelled')
+    assert.deepEqual(onDsh.harness.removedTabs, [99])
+    const allowed = await openCancelled({ url: 'https://shop.test/slow' })
+    assert.match(allowed.outcome?.message ?? '', /^caller cancelled\. The tab it opened \(tabId 99\) is still open\.$/u)
+    assert.deepEqual(allowed.harness.removedTabs, [])
+  })
+
+  it('tabs.open closes and refuses an error page whose pending URL is refused', async () => {
+    const harness = await loadBackgroundHarness({
+      tabCreateImpl: ({ url }, tabMap) => {
+        tabMap.set(99, { id: 99, url: 'chrome-error://chromewebdata/', pendingUrl: 'http://127.0.0.1:3080/x', status: 'complete' })
+        return { id: 99, url, status: 'loading' }
+      },
+    })
+    await assert.rejects(harness.api.executeBrowserOperationNow('tabs.open', { url: 'https://shop.test/', timeoutMs: 60 }), /^Error: Blocked access to the DSH Web origin/u)
+    assert.deepEqual(harness.removedTabs, [99])
   })
 
   it('blocks DSH Web URLs in plugin tools before contacting the extension', async () => {

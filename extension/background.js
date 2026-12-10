@@ -2777,10 +2777,27 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           ? { tabId: tab.id, url: tab.url || url, title: tab.title ?? '' }
           : { tabId: tab.id, url: tab.url || url, title: tab.title ?? '', waited: false }
       }
+      // Without Site access the DSH Web block and the HTTP(S) scheme rule still
+      // apply to the tab this call created: one tabs close would refuse is closed.
+      // Chrome's error page is a failed load and stays, unless its pending URL is
+      // refused. Returns the refusal and whether the close worked, or undefined.
+      const closeRefusedTab = async current => {
+        if (current === undefined) return undefined
+        if (isFailedPage(current) ? failedPageReachable(policy, current) : tabAllowedInList(policy, current)) return undefined
+        // A blank or error page's own URL is not the reason; its refused pending URL is.
+        const landed = (isBlankTabUrl(current.url) || isFailedPage(current)) && current.pendingUrl ? { url: current.pendingUrl } : current
+        let refusal = new Error('Only HTTP and HTTPS pages can be accessed by browser tools.')
+        try { requireTabDomainAccess(policy, landed) } catch (error) { refusal = error }
+        return { refusal, closed: await closeTabIfOpen(tab.id) }
+      }
+      const stillOpenNote = `The tab it opened (tabId ${tab.id}) could not be closed and is still open; ask the user to close it in Chrome.`
       let wait
       try {
         wait = await waitForTabLoad(tab.id, timeoutMs, signal)
       } catch (error) {
+        const refused = await closeRefusedTab(await chrome.tabs.get(tab.id).catch(() => undefined))
+        if (refused?.closed) throw error
+        if (refused !== undefined) throw new Error(`${error?.message ?? String(error)}. ${stillOpenNote}`, { cause: error })
         // Without Site access the tab is left open on cancellation; name it so
         // the caller can find or close it.
         throw new Error(`${error?.message ?? String(error)}. The tab it opened (tabId ${tab.id}) is still open.`, { cause: error })
@@ -2788,17 +2805,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       // A completed load reports the tab as it was at completion; a timeout or
       // removal reports whatever the tab shows now, if it still exists.
       const finalTab = wait.tab ?? await chrome.tabs.get(tab.id).catch(() => undefined)
-      // Without Site access the DSH Web block and the HTTP(S) scheme rule still
-      // apply where the tab landed: a tab tabs close would refuse is closed and
-      // refused. Chrome's error page is a failed load, reported as loaded: false.
-      if (finalTab !== undefined && !isFailedPage(finalTab) && !tabAllowedInList(policy, finalTab)) {
-        // A blank tab's own URL is not the reason; its refused pending URL is.
-        const landed = isBlankTabUrl(finalTab.url) && finalTab.pendingUrl ? { url: finalTab.pendingUrl } : finalTab
-        let refusal = new Error('Only HTTP and HTTPS pages can be accessed by browser tools.')
-        try { requireTabDomainAccess(policy, landed) } catch (error) { refusal = error }
-        if (await closeTabIfOpen(tab.id)) throw refusal
-        throw new Error(`${refusal.message} The tab it opened (tabId ${tab.id}) could not be closed and is still open; ask the user to close it in Chrome.`, { cause: refusal })
-      }
+      const refused = await closeRefusedTab(finalTab)
+      if (refused?.closed) throw refused.refusal
+      if (refused !== undefined) throw new Error(`${refused.refusal.message} ${stillOpenNote}`, { cause: refused.refusal })
       return {
         tabId: tab.id,
         url: finalTab?.url || url,
@@ -4202,6 +4211,16 @@ function tabDomainAllows(policy, tab) {
   return isAllowedExtensionUrl(policy, tab?.url) && (!tab?.pendingUrl || isAllowedExtensionUrl(policy, tab.pendingUrl))
 }
 
+/**
+ * Whether a tab showing Chrome's error page stays reachable: without Site access
+ * the tabs contract lets the agent list, navigate away from, or close it, unless
+ * it is already navigating somewhere refused. With Site access it is hidden.
+ */
+function failedPageReachable(policy, tab) {
+  return policy?.mode === 'off' && isFailedPage(tab)
+    && (!tab.pendingUrl || isBlankTabUrl(tab.pendingUrl) || isAllowedExtensionUrl(policy, tab.pendingUrl))
+}
+
 function tabAllowedInList(policy, tab) {
   if (isBlankTabUrl(tab?.url)) {
     return !tab?.pendingUrl || isBlankTabUrl(tab.pendingUrl) || isAllowedExtensionUrl(policy, tab.pendingUrl)
@@ -4270,7 +4289,7 @@ async function withDomainTabAccess(tabId, policy, signal, operation, options = {
 async function getTabs(policy) {
   const tabs = await chrome.tabs.query({})
   return tabs
-    .filter(tab => Number.isInteger(tab.id) && tabAllowedInList(policy, tab))
+    .filter(tab => Number.isInteger(tab.id) && (tabAllowedInList(policy, tab) || failedPageReachable(policy, tab)))
     .map(tab => ({
       tabId: tab.id,
       windowId: tab.windowId,
