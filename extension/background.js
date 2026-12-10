@@ -8805,10 +8805,13 @@ function captureDispositionFileName(value) {
 /**
  * Whether a Chrome download is confirmed to come from this capture's click.
  * Chrome's DownloadItem has no originating tab, and a same-origin referrer can
- * belong to any tab on that site, so neither is used. Ownership is proven only
- * by the clicked tab's own debugger session: Page.downloadWillBegin names the
- * URL of a download that tab started, and Page.windowOpen the URL of a popup it
- * opened (whose document may download itself). Anything else is left alone.
+ * belong to any tab on that site, so neither is used. The debugger session of
+ * the clicked tab is the primary proof: Page.downloadWillBegin names the URL of
+ * a download that tab started, and Page.windowOpen the URL of a popup it opened
+ * (whose document may download itself). The other accepted proof is a download
+ * that provably holds the saved file, checked by URL or byte identity after the
+ * file is chosen (see claimProvenPageBlobDownloads); everything else is left
+ * alone.
  */
 function captureOwnsDownload(state, item) {
   // Chrome's DownloadItem has no tab, so even a download a confirmed popup
@@ -8978,9 +8981,16 @@ function createCaptureDownloadState({ tabId, accept }) {
     // closed, or used for attribution unless a confirmation arrives.
     unconfirmedTabs: new Map(),
     // URLs the clicked tab's debugger session reported for its own downloads
-    // and popups. These are the only proof of ownership the capture accepts.
+    // and popups. Together with the identity proof in
+    // claimProvenPageBlobDownloads, these are the only ownership proofs the
+    // capture accepts; see captureOwnsDownload.
     downloadClaims: new Map(),
     windowOpenClaims: new Map(),
+    // Downloads the accept list rejected: a file was produced and left to
+    // Chrome, so a timeout can say so instead of claiming nothing appeared.
+    rejectedDownloads: 0,
+    // Downloads left to Chrome because the plugin would refuse the size.
+    oversizedDownloads: 0,
     // Downloads created while armed, kept untouched until confirmed.
     unconfirmedDownloads: new Map(),
     // Confirmed downloads the capture paused: id -> { urls }. They are only
@@ -9147,6 +9157,40 @@ function confirmCaptureDownloads(state) {
   }
 }
 
+/**
+ * Own an unconfirmed download only when it provably holds the chosen file.
+ *
+ * Chrome does not always report Page.downloadWillBegin for a blob: download a
+ * page starts from its own anchor, so the copy can stay untracked. Ownership is
+ * proven by byte identity, never by URL similarity or byte count: the download
+ * URL must be a blob: URL and the page blob record the spy saw at exactly that
+ * URL must hold bytes equal to the chosen file. Only that page-blob record can
+ * prove identity; a network response record at the same URL is not the page's
+ * blob and never authorizes a claim. A blob URL's content is immutable, so the bytes the
+ * page spy fetched from it are the bytes the download holds. A same-length
+ * different file, an http: URL (a one-time URL can return other bytes), and a
+ * download no page blob matches are all left untouched.
+ */
+function claimProvenPageBlobDownloads(state, chosen) {
+  if (state.unconfirmedDownloads.size === 0) return
+  const chosenBytes = typeof chosen?.base64 === 'string' ? chosen.base64 : undefined
+  if (chosenBytes === undefined) return
+  for (const [id, item] of [...state.unconfirmedDownloads]) {
+    const keys = [item.url, item.finalUrl]
+      .map(captureClaimKey)
+      .filter(value => value !== undefined && /^blob:/iu.test(value))
+    if (keys.length === 0) continue
+    const proven = keys.some(key => state.candidates.some(candidate =>
+      candidate.via === 'blob-anchor'
+      && captureClaimKey(candidate?.url) === key
+      && typeof candidate?.base64 === 'string'
+      && candidate.base64 === chosenBytes))
+    if (!proven) continue
+    state.unconfirmedDownloads.delete(id)
+    claimCaptureDownload(state, item, { candidate: false })
+  }
+}
+
 /** Track a tab confirmed as this click's popup, so its URL is read and it is closed. */
 function confirmCaptureTab(state, tabId, popupUrl) {
   state.unconfirmedTabs.delete(tabId)
@@ -9165,18 +9209,29 @@ function confirmCaptureTab(state, tabId, popupUrl) {
  * on disk nor is lost: it is cancelled only after the plugin reports that the
  * workspace save succeeded, and resumed otherwise. A download the capture
  * cannot fetch (data:, file:) or has not accepted is left running.
+ *
+ * `candidate: false` claims a copy only for cleanup. Such a claim runs after
+ * the result is already fixed, so recording it could never be returned; keeping
+ * it out of the candidate list means a later reordering cannot mislabel `via`
+ * or select a blob duplicate over the real source.
  */
-function claimCaptureDownload(state, item) {
+function claimCaptureDownload(state, item, { candidate = true } = {}) {
   const url = captureCandidateUrl(item.finalUrl || item.url)
   const contentType = typeof item.mime === 'string' ? item.mime : ''
   const suggestedFileName = captureSuggestedFileName(item.filename)
   // Chrome names a blob: download from the anchor's download attribute and a
   // Content-Disposition download from its header, so an accept list of
   // extensions must be checked against that name, not the URL's last segment.
-  if (url === undefined || !matchesAccept({ url, contentType, filename: suggestedFileName }, state.accept)) return
+  if (url === undefined || !matchesAccept({ url, contentType, filename: suggestedFileName }, state.accept)) {
+    if (url !== undefined) state.rejectedDownloads += 1
+    return
+  }
   // The plugin refuses to fetch a file this large, so this download could never
   // be saved from its URL: leave it to Chrome instead of pausing it for nothing.
-  if (Number.isSafeInteger(item.fileSize) && item.fileSize > MAX_FETCH_FILE_BYTES) return
+  if (Number.isSafeInteger(item.fileSize) && item.fileSize > MAX_FETCH_FILE_BYTES) {
+    state.oversizedDownloads += 1
+    return
+  }
   if (state.ownedDownloads.has(item.id)) return
   const fileSize = Number.isSafeInteger(item.fileSize) && item.fileSize > 0 ? item.fileSize : undefined
   const entry = {
@@ -9204,6 +9259,10 @@ function claimCaptureDownload(state, item) {
         state.ownedDownloads.delete(item.id)
       }
     }))
+  // A cleanup-only claim is not offered as the captured file; the caller
+  // already has the real source (or will read it), and recording this blob
+  // duplicate would mislabel via and could be chosen instead.
+  if (!candidate) return
   const fromPopup = entry.urls.some(value => state.popupDownloadUrls.has(value))
     || !entry.urls.some(value => state.clickDownloadUrls.has(value))
   recordCaptureDownloadCandidate(state, {
@@ -9551,7 +9610,7 @@ async function expireCaptureCleanups(now = Date.now()) {
 }
 
 /** Read the page-created blob spy once and record any blob or download anchor it saw. */
-async function collectCaptureDownloadBlobs(state) {
+async function collectCaptureDownloadBlobs(state, { blobsOnly = false } = {}) {
   if (!state.spyInstalled) return
   if (Date.now() - state.lastSpyReadAt < CAPTURE_DOWNLOAD_SPY_READ_MS) return
   state.lastSpyReadAt = Date.now()
@@ -9572,6 +9631,7 @@ async function collectCaptureDownloadBlobs(state) {
     if (/^blob:/iu.test(url)) {
       await collectCaptureDownloadBlob(state, url, suggestedFileName)
     } else {
+      if (blobsOnly) continue
       recordCaptureDownloadCandidate(state, {
         source: 'url',
         via: 'anchor',
@@ -9587,18 +9647,23 @@ async function collectCaptureDownloadBlobs(state) {
     const url = captureCandidateUrl(blob?.url)
     if (url === undefined || !/^blob:/iu.test(url) || state.seenUrls.has(url)) continue
     const contentType = typeof blob?.type === 'string' ? blob.type : ''
-    // Reading a large blob costs memory, so skip the ones this capture cannot accept.
+    // Reading a large blob costs memory, so skip the ones this capture cannot
+    // accept. The URL stays unseen so a later anchor that makes it acceptable is
+    // still collected.
     if (!matchesAccept({ contentType, url }, state.accept)) continue
     state.seenUrls.add(url)
     await collectCaptureDownloadBlob(state, url)
   }
   // A file the page fetched with fetch/XHR: the bytes stay in the page until a
-  // capture accepts this response.
+  // capture accepts this response. The post-choice tail only needs blob records.
+  if (blobsOnly) return
   const responses = Array.isArray(snapshot.responses) ? snapshot.responses : []
   for (const response of responses) {
     const url = captureCandidateUrl(response?.url)
     if (url === undefined || state.seenUrls.has(url)) continue
     const contentType = typeof response?.type === 'string' ? response.type : ''
+    // A rejected response URL also stays unseen: a later anchor or blob for it
+    // may still be acceptable, and marking it seen would suppress that source.
     if (!matchesAccept({ contentType, url }, state.accept)) continue
     state.seenUrls.add(url)
     await collectCaptureDownloadResponse(state, { ...response, url })
@@ -9760,9 +9825,11 @@ async function captureDownload(params, signal) {
       let ownedAtChoice = 0
       for (;;) {
         signal?.throwIfAborted()
-        // Once a file is chosen, only the download sources still matter: a
-        // download the page starts a moment later arrives through its own event,
-        // so no further page reads (tabs, blobs, bodies) are worth doing.
+        // Once a file is chosen, the sources that can still confirm the copy it
+        // leaves behind are the download events and the page's own blob records:
+        // a page that saved response bytes builds its blob and starts its
+        // download only after that response was chosen. Tabs and bodies are not
+        // worth re-reading at this point.
         if (chosen === undefined) {
           await collectCaptureDownloadCandidates(state)
           const choice = chooseCapturedDownload(state)
@@ -9779,6 +9846,15 @@ async function captureDownload(params, signal) {
           result = chosen
           const claimed = state.ownedDownloads.size > ownedAtChoice || captureOwnsChosenBytes(state, chosen)
           if (!claimed && Date.now() < tailUntil) {
+            // A page can fetch the chosen bytes and download them through a blob
+            // after the file was chosen, when the collect pass no longer runs.
+            // Read the spy's blob records only while such a download is
+            // unconfirmed (no tabs, responses, or bodies are re-read), and claim
+            // it only when the page blob it names holds the chosen bytes.
+            if (state.unconfirmedDownloads.size > 0) {
+              await collectCaptureDownloadBlobs(state, { blobsOnly: true })
+              claimProvenPageBlobDownloads(state, chosen)
+            }
             await delay(CAPTURE_DOWNLOAD_POLL_MS, signal ?? new AbortController().signal)
             continue
           }
@@ -9786,9 +9862,16 @@ async function captureDownload(params, signal) {
         }
         const remaining = deadline - Date.now()
         if (remaining <= 0) {
+          // Distinguish "nothing was offered" from a produced download the
+          // accept list rejected and left to Chrome.
+          const offered = state.candidates.length > 0 || state.rejectedDownloads > 0
           result = {
             captured: false,
-            reason: 'no file within ' + String(timeoutMs) + ' ms',
+            reason: offered
+              ? 'no acceptable file within ' + String(timeoutMs) + ' ms'
+              : state.oversizedDownloads > 0
+                ? 'the produced file exceeds the 10 MiB save limit'
+                : 'no file within ' + String(timeoutMs) + ' ms',
             navigated: state.navigated,
             clicked: true,
           }
